@@ -1,6 +1,6 @@
 use std::{cell::RefCell, ops::Range};
 
-use eframe::egui::{
+use egui::{
     self, FontFamily, Key, Modifiers, ScrollArea, Stroke, TextBuffer, TextEdit, Ui,
     text::{CCursor, CCursorRange, LayoutJob},
     util::undoer::Undoer,

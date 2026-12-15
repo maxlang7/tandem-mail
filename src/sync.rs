@@ -63,7 +63,7 @@ pub fn launch(
     path: PathBuf,
     account: Account,
     events: std::sync::mpsc::Sender<Event>,
-    ctx: eframe::egui::Context,
+    ctx: egui::Context,
 ) -> Commands {
     let (tx, rx) = mpsc::unbounded_channel();
     runtime.spawn(async move {
@@ -109,7 +109,7 @@ struct Worker {
     state: State,
     next_mailbox_change: Instant,
     events: std::sync::mpsc::Sender<Event>,
-    ctx: eframe::egui::Context,
+    ctx: egui::Context,
 }
 
 impl Worker {

@@ -6,19 +6,6 @@ binary="$project/target/release/tandem-mail"
 environment="$project/target/tandem-launch.env"
 
 run_tandem() {
-    # With compositor scaling disabled, XWayland exposes physical pixels.
-    # Use the monitor's Wayland scale instead of letting winit infer it from DPI.
-    if [ -z "${WINIT_X11_SCALE_FACTOR:-}" ] &&
-        [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] &&
-        [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${DISPLAY:-}" ] &&
-        command -v hyprctl >/dev/null && command -v jq >/dev/null &&
-        hyprctl -j getoption xwayland:force_zero_scaling 2>/dev/null |
-            jq -e '.int == 1' >/dev/null 2>&1 &&
-        tandem_scale=$(hyprctl monitors -j 2>/dev/null |
-            jq -er 'first(.[] | select(.focused) | .scale | numbers | select(. > 0))' 2>/dev/null)
-    then
-        export WINIT_X11_SCALE_FACTOR="$tandem_scale"
-    fi
     exec "$binary"
 }
 

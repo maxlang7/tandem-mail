@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use eframe::egui::{
+use egui::{
     self, ColorImage, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Frame, Id,
     ImageData, Label, Margin, Sense, Stroke, TextureHandle, TextureOptions, Ui,
     text::{Galley, LayoutJob, TextFormat},

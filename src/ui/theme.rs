@@ -1,4 +1,4 @@
-use eframe::egui::{
+use egui::{
     self, Color32, FontId, Frame, Margin, RichText, Stroke, TextStyle, Ui, Visuals,
 };
 

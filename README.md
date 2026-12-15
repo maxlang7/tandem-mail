@@ -38,11 +38,18 @@ The demo uses an in-memory mailbox and does not connect to Gmail. To use real ma
 nix-shell --run 'cargo run --locked -j 3'
 ```
 
-The shell supplies Rust, GTK 3, WebKitGTK 4.1, graphics libraries, and a bold font.
-The inline HTML reader uses X11, including XWayland on Wayland desktops.
-A Wayland session without XWayland uses the simplified reader. Tandem opens
-message links in Brave, which must be available on `PATH`. Platforms other
-than Linux are untested.
+The shell supplies Rust, GTK 4, WebKitGTK 6, graphics libraries, and a bold font.
+The window and the inline HTML reader are native Wayland clients. WebKit is a
+child surface of the mail window, so the compositor composites it directly.
+Tandem does not open an X11 connection. Message links open in Brave, which
+must be available on `PATH`. Platforms other than Linux are untested.
+
+The `x11` branch is the older eframe client, for X11 and XWayland. Check it
+out and build it the same way:
+
+```sh
+git checkout x11
+```
 
 To prepare the local release launcher:
 

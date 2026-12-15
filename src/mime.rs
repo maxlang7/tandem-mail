@@ -162,10 +162,13 @@ pub fn encode_with_id(
             !value.contains(['\r', '\n']),
             "Recipients must be on one line"
         );
-        if value.trim().is_empty() {
+        let value = value.trim_end();
+        if value.is_empty() {
             continue;
         }
         for recipient in value
+            .strip_suffix(',')
+            .unwrap_or(value)
             .parse::<Mailboxes>()
             .context("Check the recipient addresses")?
             .iter()

@@ -1,4 +1,4 @@
-use eframe::egui::{self, ScrollArea, TextEdit, Ui};
+use egui::{self, ScrollArea, TextEdit, Ui};
 use tokio::sync::oneshot;
 
 use super::{MailApp, Modal, subject};

@@ -1,9 +1,12 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use lettre::message::Mailbox;
 use rusqlite::{
-    Connection, OptionalExtension, TransactionBehavior, params, params_from_iter, types::Value,
+    Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter,
+    types::Value,
 };
 use serde::{Deserialize, Serialize};
 
@@ -17,13 +20,6 @@ use crate::{
 };
 
 pub struct Store(Connection);
-
-pub struct ContactHeaders {
-    pub sender: String,
-    pub recipients: String,
-    pub cc: String,
-    pub sent: bool,
-}
 
 pub struct MailExcerpt {
     pub sender: String,
@@ -129,6 +125,7 @@ impl Store {
             PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS identities (id TEXT PRIMARY KEY, email TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS states (account TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS recipient_contacts (account TEXT PRIMARY KEY, addresses TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS messages (
               pk INTEGER PRIMARY KEY, account TEXT NOT NULL, id TEXT NOT NULL, thread TEXT NOT NULL,
               raw BLOB NOT NULL, date INTEGER NOT NULL, size INTEGER NOT NULL, present INTEGER NOT NULL, epoch INTEGER NOT NULL,
@@ -241,10 +238,13 @@ impl Store {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE messages SET present=0 WHERE account=?1 AND epoch<>?2",
+        if tx.execute(
+            "UPDATE messages SET present=0 WHERE account=?1 AND epoch<>?2 AND present=1",
             params![account, epoch],
-        )?;
+        )? > 0
+        {
+            tx.execute("DELETE FROM recipient_contacts WHERE account=?1", [account])?;
+        }
         tx.execute(
             "INSERT OR REPLACE INTO states VALUES (?1,?2)",
             params![account, serde_json::to_string(state)?],
@@ -287,6 +287,9 @@ impl Store {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !messages.is_empty() || !gone.is_empty() {
+            tx.execute("DELETE FROM recipient_contacts WHERE account=?1", [account])?;
+        }
         for id in gone {
             tx.execute(
                 "UPDATE messages SET present=0 WHERE account=?1 AND id=?2",
@@ -396,10 +399,16 @@ impl Store {
     }
 
     pub fn mark_deleted_thread(&self, key: &ThreadKey) -> Result<()> {
-        self.0.execute(
+        let tx = Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
+        tx.execute(
             "UPDATE messages SET present=0 WHERE account=?1 AND thread=?2",
             params![key.account, key.thread],
         )?;
+        tx.execute(
+            "DELETE FROM recipient_contacts WHERE account=?1",
+            [&key.account],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -720,21 +729,79 @@ impl Store {
             .optional()?)
     }
 
-    pub fn recent_contact_headers(&self, account: &str) -> Result<Vec<ContactHeaders>> {
-        let mut stmt = self.0.prepare("SELECT m.sender,m.recipients,m.cc,
-                EXISTS (SELECT 1 FROM tags WHERE msg=m.pk AND label='SENT')
-            FROM messages m WHERE m.present=1 AND m.account=?1
-                AND NOT EXISTS (SELECT 1 FROM tags WHERE msg=m.pk AND label IN ('SPAM','TRASH','DRAFT'))
-            ORDER BY m.date DESC,m.pk DESC LIMIT 1200")?;
-        let rows = stmt.query_map([account], |r| {
-            Ok(ContactHeaders {
-                sender: r.get(0)?,
-                recipients: r.get(1)?,
-                cc: r.get(2)?,
-                sent: r.get(3)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    pub fn recipient_contacts(&self, account: &Account) -> Result<Vec<Mailbox>> {
+        let cached: Option<String> = self
+            .0
+            .query_row(
+                "SELECT addresses FROM recipient_contacts WHERE account=?1",
+                [&account.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(cached) = cached {
+            let addresses: Vec<String> = serde_json::from_str(&cached)?;
+            return Ok(addresses
+                .iter()
+                .flat_map(|address| mime::parse_mailboxes(address))
+                .collect());
+        }
+
+        // Read the headers and write the snapshot together so a concurrent sync can't
+        // leave a stale snapshot behind after invalidating it.
+        let tx = Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
+        let mut contacts: HashMap<String, (Mailbox, bool, usize)> = HashMap::new();
+        {
+            let mut stmt = tx.prepare("SELECT m.sender,m.recipients,m.cc,m.bcc,
+                    EXISTS (SELECT 1 FROM tags WHERE msg=m.pk AND label='SENT') AS sent
+                FROM messages m WHERE m.present=1 AND m.account=?1
+                    AND NOT EXISTS (SELECT 1 FROM tags WHERE msg=m.pk AND label IN ('SPAM','TRASH','DRAFT'))
+                ORDER BY m.date DESC,m.pk DESC LIMIT 1200")?;
+            let mut rows = stmt.query([&account.id])?;
+            let mut position = 0;
+            while let Some(row) = rows.next()? {
+                let sent: bool = row.get(4)?;
+                let columns = if sent { 1..4 } else { 0..1 };
+                for column in columns {
+                    for address in mime::parse_mailboxes(row.get_ref(column)?.as_str()?) {
+                        let email = address.email.to_string().to_ascii_lowercase();
+                        if email.eq_ignore_ascii_case(&account.email) {
+                            continue;
+                        }
+                        contacts
+                            .entry(email)
+                            .and_modify(|(contact, was_sent, rank)| {
+                                if sent && !*was_sent {
+                                    *was_sent = true;
+                                    *rank = position;
+                                }
+                                if contact.name.is_none() {
+                                    contact.name.clone_from(&address.name);
+                                }
+                            })
+                            .or_insert((address, sent, position));
+                    }
+                }
+                position += 1;
+            }
+        }
+        let mut contacts = contacts.into_iter().collect::<Vec<_>>();
+        contacts.sort_by(|(a, (_, a_sent, a_rank)), (b, (_, b_sent, b_rank))| {
+            b_sent
+                .cmp(a_sent)
+                .then_with(|| a_rank.cmp(b_rank))
+                .then_with(|| a.cmp(b))
+        });
+        let addresses: Vec<_> = contacts
+            .into_iter()
+            .map(|(_, (address, _, _))| address)
+            .collect();
+        let serialized = addresses.iter().map(Mailbox::to_string).collect::<Vec<_>>();
+        tx.execute(
+            "INSERT OR REPLACE INTO recipient_contacts VALUES (?1,?2)",
+            params![account.id, serde_json::to_string(&serialized)?],
+        )?;
+        tx.commit()?;
+        Ok(addresses)
     }
 
     pub fn sent_examples(&self, key: &ThreadKey) -> Result<Vec<MailExcerpt>> {

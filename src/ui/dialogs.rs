@@ -1,5 +1,5 @@
 use chrono::{Local, NaiveDateTime, TimeZone};
-use eframe::egui::{
+use egui::{
     self, Align, Align2, Context, Grid, Layout, RichText, ScrollArea, TextEdit, Ui, vec2,
 };
 
@@ -887,7 +887,8 @@ fn shortcuts(ui: &mut Ui) {
                 ("Ctrl+K", "Open command menu"),
                 ("Ctrl+R", "Refresh mail"),
                 ("c", "Compose"),
-                ("e / #", "Archive / move to Trash"),
+                ("e", "Archive selected threads"),
+                ("#", "Move to Trash"),
                 ("s", "Toggle star"),
                 ("Shift+U / Shift+I", "Mark unread / read"),
                 ("r / a / f", "Reply / reply all / forward"),

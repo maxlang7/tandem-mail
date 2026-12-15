@@ -1,4 +1,4 @@
-use eframe::egui::{
+use egui::{
     self, Align, Align2, Button, Color32, Context, FontId, Frame, Id, Label, Layout, Margin, Rect,
     RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, pos2, vec2,
 };
@@ -830,7 +830,7 @@ impl MailApp {
             return;
         }
         let t = self.theme;
-        if icon_button(ui, Icon::Archive, "Archive (e)", t).clicked() {
+        if icon_button(ui, Icon::Archive, "Archive", t).clicked() {
             self.action(Action::labels(&[], &["INBOX"]), true);
         }
         if icon_button(ui, Icon::Trash, "Move to Trash (#)", t).clicked() {

@@ -13,6 +13,8 @@ mod store;
 mod sync;
 mod ui;
 #[cfg(target_os = "linux")]
+mod host;
+#[cfg(target_os = "linux")]
 mod web_reader;
 
 use std::{
@@ -22,7 +24,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use eframe::egui;
+use egui;
 use store::Store;
 
 fn main() -> Result<()> {
@@ -82,44 +84,28 @@ fn main() -> Result<()> {
     }
     let demo = args == ["--demo"];
     anyhow::ensure!(demo || args.is_empty(), "{USAGE}");
-    let mut native = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1320., 840.])
-            .with_min_inner_size([780., 520.])
-            .with_app_id("io.tandem_mail.TandemMail"),
-        ..Default::default()
-    };
+    #[cfg(not(target_os = "linux"))]
+    anyhow::bail!("Tandem Mail requires Wayland");
     #[cfg(target_os = "linux")]
-    if std::env::var_os("DISPLAY").is_some() {
-        use winit::platform::x11::EventLoopBuilderExtX11;
-        native.event_loop_builder = Some(Box::new(|builder| {
-            builder.with_x11();
-        }));
-    }
-    eframe::run_native(
-        "Tandem Mail",
-        native,
-        Box::new(move |cc| {
-            let ctx = cc.egui_ctx.clone();
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let result =
-                    prepare_mailbox(&ctx, &home, &dir, demo).map_err(|error| format!("{error:#}"));
-                let _ = tx.send(result);
-                ctx.request_repaint();
-            });
-            Ok(Box::new(Desktop {
-                state: DesktopState::Loading(rx),
-                #[cfg(target_os = "linux")]
-                reader: web_reader::Reader::new(cc)
-                    .map_err(|error| {
-                        eprintln!("HTML reader: {error:#}");
-                    })
-                    .ok(),
-            }))
-        }),
-    )
-    .map_err(|e| anyhow::anyhow!("Could not open Tandem Mail: {e}"))
+    host::run(move |ctx, embed| {
+        let ctx = ctx.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result =
+                prepare_mailbox(&ctx, &home, &dir, demo).map_err(|error| format!("{error:#}"));
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        let mut desktop = Desktop {
+            state: DesktopState::Loading(rx),
+            reader: Some(web_reader::Reader::new(
+                &embed.overlay,
+                embed.wake,
+                embed.focus_egui,
+            )),
+        };
+        Box::new(move |ctx| desktop.ui(ctx))
+    })
 }
 
 struct ReadyMailbox {
@@ -135,12 +121,11 @@ enum DesktopState {
 
 struct Desktop {
     state: DesktopState,
-    #[cfg(target_os = "linux")]
     reader: Option<web_reader::Reader>,
 }
 
-impl eframe::App for Desktop {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+impl Desktop {
+    fn ui(&mut self, ctx: &egui::Context) {
         use std::sync::mpsc::TryRecvError;
         if let DesktopState::Loading(receiver) = &self.state {
             match receiver.try_recv() {
@@ -154,14 +139,12 @@ impl eframe::App for Desktop {
         }
 
         if let DesktopState::Ready(mailbox) = &mut self.state {
-            #[cfg(target_os = "linux")]
             if let Some(reader) = &mut self.reader {
                 for url in reader.begin_frame(ctx) {
                     mailbox.app.open_mail_link(&url);
                 }
             }
-            mailbox.app.update(ctx, frame);
-            #[cfg(target_os = "linux")]
+            mailbox.app.frame(ctx);
             if let Some(reader) = &mut self.reader {
                 reader.end_frame(
                     ctx,
@@ -189,10 +172,6 @@ impl eframe::App for Desktop {
                     );
                 });
             });
-    }
-    #[cfg(target_os = "linux")]
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
-        self.reader = None;
     }
 }
 

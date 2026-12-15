@@ -1,25 +1,20 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    os::raw::c_ulong,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, ensure};
-use eframe::egui::{self, Color32, Context, Id, Rect, Ui, scroll_area};
-use gtk::{gdk, glib, prelude::*};
-use javascriptcore::ValueExt;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use egui::{self, Color32, Context, Id, Rect, Ui, scroll_area};
+use gtk4::{gdk, glib, prelude::*};
 use reqwest::Url;
-use webkit2gtk::{
-    ContextMenuAction, ContextMenuExt, ContextMenuItemExt, LoadEvent, NavigationPolicyDecision,
-    NavigationPolicyDecisionExt, NavigationType, PolicyDecisionExt, PolicyDecisionType,
-    SettingsExt, URIRequestExt, UserContentInjectedFrames, UserContentManagerExt, UserStyleLevel,
-    UserStyleSheet, WebContext, WebView, WebViewExt,
+use webkit6::prelude::*;
+use webkit6::{
+    ContextMenuAction, LoadEvent, NavigationPolicyDecision, NavigationType, NetworkSession,
+    PolicyDecisionType, UserContentInjectedFrames, UserStyleLevel, UserStyleSheet, WebView,
 };
-use x11_dl::xlib;
 
 use crate::{html_mail::Document, message_body::web_url, ui::Theme};
 
@@ -128,9 +123,11 @@ pub struct Reader {
     views: HashMap<MessageKey, Page>,
     failed: Vec<MessageKey>,
     spare: Option<Page>,
-    context: Option<WebContext>,
-    x11: Rc<Connection>,
+    session: Option<NetworkSession>,
+    overlay: gtk4::Overlay,
     input: Rc<Input>,
+    wake: Rc<dyn Fn()>,
+    focus_egui: Rc<dyn Fn()>,
     scroll_area: Option<ScrollArea>,
 }
 
@@ -142,44 +139,22 @@ struct Input {
 }
 
 impl Reader {
-    pub fn new(window: &impl HasWindowHandle) -> Result<Self> {
-        let RawWindowHandle::Xlib(handle) = window.window_handle()?.as_raw() else {
-            anyhow::bail!("The HTML pane requires an X11 window");
-        };
-        gdk::set_allowed_backends("x11");
-        gtk::init()?;
-        let display = gdk::Display::default()
-            .context("GTK could not open the display")?
-            .downcast::<gdkx11::X11Display>()
-            .map_err(|_| anyhow::anyhow!("GTK could not open the X11 display"))?;
-        let display = unsafe { gdkx11::ffi::gdk_x11_display_get_xdisplay(display.as_ptr()) };
-        ensure!(!display.is_null(), "The X11 display is unavailable");
-        let lib = xlib::Xlib::open()?;
-        let display: *mut xlib::Display = display.cast();
-        let mut class = xlib::XClassHint {
-            res_name: c"tandem-mail".as_ptr().cast_mut(),
-            res_class: c"io.tandem_mail.TandemMail".as_ptr().cast_mut(),
-        };
-        unsafe {
-            (lib.XSetClassHint)(display, handle.window, &mut class);
-        }
-        Ok(Self {
+    pub fn new(overlay: &gtk4::Overlay, wake: Rc<dyn Fn()>, focus_egui: Rc<dyn Fn()>) -> Self {
+        Self {
             views: HashMap::new(),
             failed: Vec::new(),
             spare: None,
-            context: None,
-            x11: Rc::new(Connection {
-                lib,
-                display,
-                parent: handle.window,
-            }),
+            session: None,
+            overlay: overlay.clone(),
             input: Rc::new(Input::default()),
+            wake,
+            focus_egui,
             scroll_area: None,
-        })
+        }
     }
 
     pub fn begin_frame(&mut self, ctx: &Context) -> Vec<Url> {
-        // GTK and the winit window share the UI thread.
+        // GTK and the mail window share the UI thread.
         let main = glib::MainContext::default();
         for _ in 0..64 {
             if !main.iteration(false) {
@@ -232,8 +207,6 @@ impl Reader {
                     self.spare = Some(page);
                 }
             });
-        let scale = ctx.pixels_per_point();
-        let mut active = false;
         for body in frame.bodies {
             let mut visible = body.rect.intersect(body.clip);
             if let Some(area) = frame.scroll {
@@ -248,13 +221,22 @@ impl Reader {
             let page = match self.views.entry(body.id.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let context = self.context.get_or_insert_with(WebContext::new_ephemeral);
+                    let session = self
+                        .session
+                        .get_or_insert_with(NetworkSession::new_ephemeral);
                     let page = match self.spare.take() {
                         Some(mut page) => {
                             page.reset();
                             Ok(page)
                         }
-                        None => Page::new(&self.x11, context, &self.input, ctx),
+                        None => Page::new(
+                            &self.overlay,
+                            session,
+                            &self.input,
+                            &self.wake,
+                            &self.focus_egui,
+                            ctx,
+                        ),
                     };
                     match page {
                         Ok(page) => entry.insert(page),
@@ -267,88 +249,16 @@ impl Reader {
                     }
                 }
             };
-            page.show(&body, visible, scale);
-            active = true;
-        }
-        if active {
-            ctx.request_repaint_after(Duration::from_millis(32));
+            page.show(&body, visible);
         }
     }
 }
 
-struct Connection {
-    lib: xlib::Xlib,
-    display: *mut xlib::Display,
-    parent: c_ulong,
-}
-
-// The outer X11 window clips the webview to the egui scroll area.
-struct ClipWindow {
-    connection: Rc<Connection>,
-    id: c_ulong,
-}
-
-impl ClipWindow {
-    fn new(connection: &Rc<Connection>) -> Self {
-        let id = unsafe {
-            (connection.lib.XCreateSimpleWindow)(
-                connection.display,
-                connection.parent,
-                0,
-                0,
-                1,
-                1,
-                0,
-                0,
-                0,
-            )
-        };
-        Self {
-            connection: connection.clone(),
-            id,
-        }
-    }
-
-    fn move_resize(&self, [left, top, right, bottom]: [i32; 4]) {
-        let connection = &self.connection;
-        unsafe {
-            (connection.lib.XMoveResizeWindow)(
-                connection.display,
-                self.id,
-                left,
-                top,
-                (right - left) as u32,
-                (bottom - top) as u32,
-            );
-        }
-    }
-
-    fn set_visible(&self, visible: bool) {
-        let connection = &self.connection;
-        unsafe {
-            if visible {
-                (connection.lib.XMapWindow)(connection.display, self.id);
-            } else {
-                (connection.lib.XUnmapWindow)(connection.display, self.id);
-            }
-            (connection.lib.XFlush)(connection.display);
-        }
-    }
-}
-
-impl Drop for ClipWindow {
-    fn drop(&mut self) {
-        unsafe {
-            (self.connection.lib.XDestroyWindow)(self.connection.display, self.id);
-        }
-    }
-}
-
+// Clips the web view to the egui scroll area. Hidden widgets skip layout, so a
+// page that is still measuring stays allocated and fully transparent.
 struct Page {
-    window: gtk::Window,
-    surface: gdk::Window,
+    clip: gtk4::Fixed,
     view: WebView,
-    clip: ClipWindow,
     layout: Rc<Cell<Layout>>,
     generation: Rc<Cell<u32>>,
     scroll_top: Rc<Cell<f32>>,
@@ -357,34 +267,22 @@ struct Page {
     colors: Option<(bool, bool)>,
     bounds: Option<([i32; 4], [i32; 4])>,
     visible: bool,
-    scale: f32,
 }
 
 impl Page {
     fn new(
-        connection: &Rc<Connection>,
-        context: &WebContext,
+        overlay: &gtk4::Overlay,
+        session: &NetworkSession,
         input: &Rc<Input>,
+        wake: &Rc<dyn Fn()>,
+        focus_egui: &Rc<dyn Fn()>,
         ctx: &Context,
     ) -> Result<Self> {
-        let clip = ClipWindow::new(connection);
-        let window = gtk::Window::new(gtk::WindowType::Popup);
-        let view = WebView::with_context(context);
-        window.add(&view);
-        window.realize();
-        let surface = window
-            .window()
-            .context("WebKit window could not be realized")?;
-        let xid = surface
-            .downcast_ref::<gdkx11::X11Window>()
-            .context("WebKit window is not on X11")?
-            .xid();
-        // Reparent before mapping so GTK's popup occupies the clipped part of
-        // Tandem's window and never appears as a separate desktop window.
-        unsafe {
-            (connection.lib.XReparentWindow)(connection.display, xid, clip.id, 0, 0);
-        }
-        let settings = WebViewExt::settings(&view).context("WebKit settings unavailable")?;
+        let view = WebView::builder().network_session(session).build();
+        view.set_focusable(true);
+        view.set_focus_on_click(true);
+        let settings =
+            WebViewExt::settings(&view).context("WebKit settings unavailable")?;
         settings.set_enable_javascript_markup(false);
         settings.set_enable_dns_prefetching(false);
         settings.set_enable_developer_extras(false);
@@ -394,17 +292,22 @@ impl Page {
         settings.set_allow_modal_dialogs(false);
         settings.set_javascript_can_open_windows_automatically(false);
 
-        connect_input(&view, input, connection);
+        connect_input(&view, input, wake, focus_egui);
         let layout = Rc::new(Cell::new(Layout::Loading));
         let generation = Rc::new(Cell::new(0));
         let scroll_top = Rc::new(Cell::new(0.));
         connect_layout(&view, &layout, &generation, &scroll_top, ctx)?;
-        window.show_all();
+        let clip = gtk4::Fixed::new();
+        clip.set_overflow(gtk4::Overflow::Hidden);
+        clip.set_halign(gtk4::Align::Start);
+        clip.set_valign(gtk4::Align::Start);
+        clip.set_can_target(false);
+        clip.set_visible(false);
+        clip.put(&view, 0., 0.);
+        overlay.add_overlay(&clip);
         Ok(Self {
-            window,
-            surface,
-            view,
             clip,
+            view,
             layout,
             generation,
             scroll_top,
@@ -413,14 +316,12 @@ impl Page {
             colors: None,
             bounds: None,
             visible: false,
-            scale: 0.,
         })
     }
 
-    fn show(&mut self, body: &Body, visible: Rect, scale: f32) {
+    fn show(&mut self, body: &Body, visible: Rect) {
         let edges = |rect: Rect| {
-            [rect.left(), rect.top(), rect.right(), rect.bottom()]
-                .map(|point| (point * scale).round() as i32)
+            [rect.left(), rect.top(), rect.right(), rect.bottom()].map(|point| point.round() as i32)
         };
         let clip = edges(visible);
         if clip[0] >= clip[2] || clip[1] >= clip[3] {
@@ -428,7 +329,7 @@ impl Page {
             return;
         }
         // Allocate at most two reading panes of native content. The outer
-        // scroll area can still represent the full document on HiDPI displays.
+        // scroll area can still represent the full document.
         let page_height = body.clip.height().max(480.);
         let view_height = body.rect.height().min(page_height * 2.);
         let visible_offset = visible.top() - body.rect.top();
@@ -438,29 +339,22 @@ impl Page {
         viewport.min.y += scroll_top;
         viewport.max.y = viewport.min.y + view_height;
         let rect = edges(viewport);
-        if !self.window.is_visible() {
-            self.window.show_all();
-        }
         if self.bounds != Some((rect, clip)) {
-            self.clip.move_resize(clip);
-            let gdk_scale = self.surface.scale_factor();
-            let logical = |pixels: i32| (pixels as f32 / gdk_scale as f32).round() as i32;
-            let width = logical(rect[2] - rect[0]).max(1);
-            let height = logical(rect[3] - rect[1]).max(1);
-            self.surface.move_resize(
-                logical(rect[0] - clip[0]),
-                logical(rect[1] - clip[1]),
-                width,
-                height,
+            let width = (clip[2] - clip[0]).max(1);
+            let height = (clip[3] - clip[1]).max(1);
+            self.clip.set_margin_start(clip[0]);
+            self.clip.set_margin_top(clip[1]);
+            self.clip.set_size_request(width, height);
+            self.clip.move_(
+                &self.view,
+                (rect[0] - clip[0]) as f64,
+                (rect[1] - clip[1]) as f64,
             );
-            self.window
-                .size_allocate(&gtk::Allocation::new(0, 0, width, height));
+            self.view.set_size_request(
+                (rect[2] - rect[0]).max(1),
+                (rect[3] - rect[1]).max(1),
+            );
             self.bounds = Some((rect, clip));
-        }
-        if self.scale != scale {
-            self.scale = scale;
-            self.view
-                .set_zoom_level(f64::from(scale) / f64::from(self.view.scale_factor()));
         }
         if self.colors != Some((body.theme.dark, body.original_colors)) {
             apply_colors(&self.view, body.theme, body.original_colors);
@@ -487,7 +381,7 @@ impl Page {
         } else if scroll_changed && !self.view.is_loading() {
             self.view.evaluate_javascript(
                 &format!("window.tandemScrollTop = {scroll_top}; window.scrollTo(window.scrollX, {scroll_top});"),
-                Some(WORLD), None, gtk::gio::Cancellable::NONE, |_| {},
+                Some(WORLD), None, gtk4::gio::Cancellable::NONE, |_| {},
             );
         }
         if matches!(self.layout.get(), Layout::Loading)
@@ -497,10 +391,13 @@ impl Page {
         {
             self.layout.set(Layout::Failed);
         }
-        if !self.visible && matches!(self.layout.get(), Layout::Ready(_)) {
-            self.clip.set_visible(true);
-            self.visible = true;
-        }
+        let ready = matches!(self.layout.get(), Layout::Ready(_));
+        // Keep the widget allocated while it measures. Fully transparent surfaces
+        // are cheap for the compositor, and a hidden widget would report no height.
+        self.clip.set_visible(true);
+        self.clip.set_opacity(if ready { 1. } else { 0. });
+        self.clip.set_can_target(ready);
+        self.visible = ready;
     }
 
     fn reset(&mut self) {
@@ -509,25 +406,27 @@ impl Page {
     }
 
     fn hide(&mut self) {
-        if self.visible {
+        if self.clip.is_visible() {
             self.clip.set_visible(false);
-            self.visible = false;
         }
-        self.window.hide();
+        self.visible = false;
     }
 }
 
 impl Drop for Page {
     fn drop(&mut self) {
-        // The GTK-owned child must go away before the X11 clipping window.
-        unsafe {
-            self.window.destroy();
-        }
+        self.clip.unparent();
     }
 }
 
-fn connect_input(view: &WebView, input: &Rc<Input>, connection: &Rc<Connection>) {
+fn connect_input(
+    view: &WebView,
+    input: &Rc<Input>,
+    wake: &Rc<dyn Fn()>,
+    focus_egui: &Rc<dyn Fn()>,
+) {
     let links = input.clone();
+    let wake_for_links = wake.clone();
     view.connect_decide_policy(move |_, decision, kind| {
         if kind == PolicyDecisionType::Response {
             return false;
@@ -545,12 +444,13 @@ fn connect_input(view: &WebView, input: &Rc<Input>, connection: &Rc<Connection>)
                 && let Some(url) = web_url(&uri)
             {
                 links.links.borrow_mut().push(url);
+                wake_for_links();
             }
         }
         decision.ignore();
         true
     });
-    view.connect_context_menu(|_, menu, _, _| {
+    view.connect_context_menu(|_, menu, _| {
         for item in menu.items() {
             if !matches!(
                 item.stock_action(),
@@ -565,53 +465,46 @@ fn connect_input(view: &WebView, input: &Rc<Input>, connection: &Rc<Connection>)
     });
 
     let wheel = input.clone();
-    view.connect_scroll_event(move |_, event| {
-        let delta = match event.direction() {
-            gdk::ScrollDirection::Up => -48.,
-            gdk::ScrollDirection::Down => 48.,
-            gdk::ScrollDirection::Smooth => (event.delta().1 * 48.) as f32,
-            _ => return glib::Propagation::Proceed,
+    let wake_for_scroll = wake.clone();
+    let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
+    scroll.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    scroll.connect_scroll(move |controller, _dx, dy| {
+        let delta = match controller.unit() {
+            gdk::ScrollUnit::Wheel => dy as f32 * 48.,
+            _ => dy as f32,
         };
         wheel.wheel.set(wheel.wheel.get() + delta);
+        wake_for_scroll();
         glib::Propagation::Stop
     });
+    view.add_controller(scroll);
 
-    let x11 = connection.clone();
-    view.connect_button_press_event(move |view, event| {
-        if let Some(window) = view
-            .toplevel()
-            .and_then(|widget| widget.window())
-            .and_then(|window| window.downcast::<gdkx11::X11Window>().ok())
-        {
-            unsafe {
-                (x11.lib.XSetInputFocus)(
-                    x11.display,
-                    window.xid(),
-                    xlib::RevertToParent,
-                    event.time().into(),
-                );
-            }
-            view.grab_focus();
-        }
-        glib::Propagation::Proceed
+    let focus = view.clone();
+    let click = gtk4::GestureClick::new();
+    click.set_button(0);
+    click.connect_pressed(move |_, _, _, _| {
+        focus.grab_focus();
     });
-    let x11 = connection.clone();
+    view.add_controller(click);
+
     let input = input.clone();
-    view.connect_key_press_event(move |_, event| {
-        let state = event.state();
+    let focus_egui = focus_egui.clone();
+    let keys = gtk4::EventControllerKey::new();
+    keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    keys.connect_key_pressed(move |_, key, _, state| {
         let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
         let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
-        let alt = state.contains(gdk::ModifierType::MOD1_MASK);
-        let key = event.keyval().name();
+        let alt = state.contains(gdk::ModifierType::ALT_MASK);
+        let name = key.name();
         if ctrl
-            && key
+            && name
                 .as_deref()
                 .is_some_and(|key| matches!(key.to_ascii_lowercase().as_str(), "a" | "c"))
         {
             return glib::Propagation::Proceed;
         }
         if !ctrl && !alt {
-            let delta = match key.as_deref() {
+            let delta = match name.as_deref() {
                 Some("Down") => 48.,
                 Some("Up") => -48.,
                 Some("Page_Down" | "space") if !shift => 520.,
@@ -620,10 +513,11 @@ fn connect_input(view: &WebView, input: &Rc<Input>, connection: &Rc<Connection>)
             };
             if delta != 0. {
                 input.wheel.set(input.wheel.get() + delta);
+                focus_egui();
                 return glib::Propagation::Stop;
             }
         }
-        let Some(key) = key.as_deref().and_then(|key| egui::Key::from_name(key)) else {
+        let Some(key) = name.as_deref().and_then(egui::Key::from_name) else {
             return glib::Propagation::Proceed;
         };
         input.keys.borrow_mut().push(egui::Event::Key {
@@ -639,17 +533,10 @@ fn connect_input(view: &WebView, input: &Rc<Input>, connection: &Rc<Connection>)
                 mac_cmd: false,
             },
         });
-        // Return keyboard focus to Tandem so a shortcut can open an editor.
-        unsafe {
-            (x11.lib.XSetInputFocus)(
-                x11.display,
-                x11.parent,
-                xlib::RevertToParent,
-                event.time().into(),
-            );
-        }
+        focus_egui();
         glib::Propagation::Stop
     });
+    view.add_controller(keys);
 }
 
 fn connect_layout(
@@ -665,9 +552,8 @@ fn connect_layout(
     let layout_changed = layout.clone();
     let repaint = ctx.clone();
     let document_generation = generation.clone();
-    manager.connect_script_message_received(Some("height"), move |_, result| {
-        if let Some(value) = result.js_value()
-            && let Some((generation, height)) = value.to_str().split_once(':')
+    manager.connect_script_message_received(Some("height"), move |_, value| {
+        if let Some((generation, height)) = value.to_str().split_once(':')
             && generation.parse::<u32>() == Ok(document_generation.get())
             && let Ok(height) = height.parse::<f32>()
             && height.is_finite()
@@ -681,7 +567,7 @@ fn connect_layout(
         }
     });
     ensure!(
-        manager.register_script_message_handler_in_world("height", WORLD),
+        manager.register_script_message_handler("height", Some(WORLD)),
         "Could not set up HTML layout reporting"
     );
     let layout_loaded = layout.clone();
@@ -710,7 +596,7 @@ fn connect_layout(
                     window.addEventListener("resize", reflow);
                     reflow();
                 })();"#),
-                Some(WORLD), None, gtk::gio::Cancellable::NONE,
+                Some(WORLD), None, gtk4::gio::Cancellable::NONE,
                 move |result| {
                     if let Err(error) = result && generation.get() == expected_generation {
                         eprintln!("HTML reader: {error}");
@@ -777,9 +663,9 @@ fn apply_colors(view: &WebView, theme: Theme, original: bool) {
         theme.surface
     };
     view.set_background_color(&gdk::RGBA::new(
-        f64::from(background.r()) / 255.,
-        f64::from(background.g()) / 255.,
-        f64::from(background.b()) / 255.,
+        f32::from(background.r()) / 255.,
+        f32::from(background.g()) / 255.,
+        f32::from(background.b()) / 255.,
         1.,
     ));
 }
@@ -789,21 +675,8 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires a graphical X11 session with WebKitGTK"]
-    fn long_html_message_scrolls_at_double_scale() -> Result<()> {
-        struct Parent(c_ulong);
-        impl HasWindowHandle for Parent {
-            fn window_handle(
-                &self,
-            ) -> std::result::Result<
-                raw_window_handle::WindowHandle<'_>,
-                raw_window_handle::HandleError,
-            > {
-                let raw = raw_window_handle::XlibWindowHandle::new(self.0);
-                Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(raw.into()) })
-            }
-        }
-
+    #[ignore = "requires a Wayland session with WebKitGTK"]
+    fn long_html_message_scrolls() -> Result<()> {
         fn wait_until(mut condition: impl FnMut() -> bool) -> Result<()> {
             let main = glib::MainContext::default();
             let deadline = Instant::now() + Duration::from_secs(8);
@@ -816,21 +689,24 @@ mod tests {
             Ok(())
         }
 
-        gdk::set_allowed_backends("x11");
-        gtk::init()?;
-        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        gdk::set_allowed_backends("wayland");
+        gtk4::init()?;
+        let window = gtk4::Window::new();
         window.set_default_size(1000, 700);
-        window.show_all();
-        let xid = window
-            .window()
-            .context("Missing X11 window")?
-            .downcast::<gdkx11::X11Window>()
-            .map_err(|_| anyhow::anyhow!("Expected X11"))?
-            .xid();
-        let reader = Reader::new(&Parent(xid))?;
+        let overlay = gtk4::Overlay::new();
+        window.set_child(Some(&overlay));
+        window.present();
+        let reader = Reader::new(&overlay, Rc::new(|| {}), Rc::new(|| {}));
         let ctx = Context::default();
-        let context = WebContext::new_ephemeral();
-        let mut view = Page::new(&reader.x11, &context, &reader.input, &ctx)?;
+        let session = NetworkSession::new_ephemeral();
+        let mut view = Page::new(
+            &reader.overlay,
+            &session,
+            &reader.input,
+            &reader.wake,
+            &reader.focus_egui,
+            &ctx,
+        )?;
 
         let raw = format!(
             "Content-Type: text/html\r\n\r\n<body style='margin:0;background:#fff'>{}<p>End of newsletter</p></body>",
@@ -846,14 +722,14 @@ mod tests {
             rect: clip,
             clip,
         };
-        view.show(&body, clip, 2.);
+        view.show(&body, clip);
         wait_until(|| matches!(view.layout.get(), Layout::Ready(_)))?;
         let Layout::Ready(height) = view.layout.get() else {
             unreachable!()
         };
         assert!(height > 10_000.);
         body.rect.min.y = 300. - height;
-        view.show(&body, clip, 2.);
+        view.show(&body, clip);
 
         let measured = Rc::new(RefCell::new(None));
         let result = measured.clone();
@@ -866,7 +742,7 @@ mod tests {
             })"#,
             Some(WORLD),
             None,
-            gtk::gio::Cancellable::NONE,
+            gtk4::gio::Cancellable::NONE,
             move |value| *result.borrow_mut() = Some(value),
         );
         wait_until(|| measured.borrow().is_some())?;

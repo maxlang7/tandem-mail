@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use eframe::egui::{
+use egui::{
     self, Color32, Id, Pos2, Rect, Response, Sense, Stroke, Ui, WidgetInfo, WidgetType,
     collapsing_header::CollapsingState, vec2,
 };

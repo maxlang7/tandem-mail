@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{Context, Id, Key, Modifiers};
+use egui::{Context, Id, Key, Modifiers};
 
 use crate::{
     mime,
@@ -274,7 +274,10 @@ impl MailApp {
                 Event::Status(id, status) => {
                     self.statuses.insert(id, status);
                 }
-                Event::Changed => self.dirty = true,
+                Event::Changed => {
+                    self.dirty = true;
+                    self.recipients.refresh_contacts();
+                }
                 Event::Feedback(message, error) => {
                     self.toast(message, error);
                     self.dirty = true;
@@ -807,7 +810,7 @@ impl MailApp {
             ctx.input_mut(|input| {
                 let mut hit = false;
                 input.events.retain(|event| {
-                    if let eframe::egui::Event::Key {
+                    if let egui::Event::Key {
                         key,
                         pressed: true,
                         modifiers,
@@ -830,7 +833,7 @@ impl MailApp {
             ctx.input_mut(|input| {
                 let mut hit = false;
                 input.events.retain(|event| {
-                    if matches!(event, eframe::egui::Event::Text(text) if text == target) {
+                    if matches!(event, egui::Event::Text(text) if text == target) {
                         hit = true;
                         return false;
                     }
@@ -942,7 +945,11 @@ impl MailApp {
                 self.toggle_selected(row.key.clone());
             }
         } else if key(Modifiers::NONE, Key::E) {
-            self.action(Action::labels(&[], &["INBOX"]), true);
+            if self.selected.is_empty() {
+                self.toast("Select threads with x before archiving", false);
+            } else {
+                self.action(Action::labels(&[], &["INBOX"]), true);
+            }
         } else if key(Modifiers::SHIFT, Key::Num3) || character("#") {
             self.action(Action::Trash, true);
         } else if key(Modifiers::SHIFT, Key::U) {
@@ -1010,7 +1017,7 @@ impl MailApp {
         self.modal.is_some() || (self.draft.is_some() && !self.inline_compose())
     }
 
-    fn frame(&mut self, ctx: &Context) {
+    pub(crate) fn frame(&mut self, ctx: &Context) {
         self.process_events(ctx);
         self.keys(ctx);
         self.reader_content.poll(
@@ -1031,12 +1038,6 @@ impl MailApp {
         if self.loaded_at.elapsed() > Duration::from_secs(30) {
             self.reload();
         }
-    }
-}
-
-impl eframe::App for MailApp {
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        self.frame(ctx);
     }
 }
 
@@ -1095,7 +1096,7 @@ fn tag_name(tag: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{self, Event, Key, Modifiers, RawInput, Rect, pos2, vec2};
+    use egui::{self, Event, Key, Modifiers, RawInput, Rect, pos2, vec2};
 
     use super::{MailApp, Modal, View, seed_demo};
     use crate::{model::Label, store::Store, sync::Command};
@@ -1220,7 +1221,7 @@ mod tests {
     }
 
     #[test]
-    fn archive_shortcut_uses_the_focused_row_and_open_thread() -> anyhow::Result<()> {
+    fn archive_shortcut_requires_selected_threads() -> anyhow::Result<()> {
         let path = std::path::PathBuf::from(":memory:");
         let accounts = crate::model::accounts(std::path::Path::new("/tmp"), &path)?;
         let mut store = Store::open(&path)?;
@@ -1256,20 +1257,42 @@ mod tests {
                 |context| app.frame(context),
             );
         };
-        press(&mut app, Key::J, false);
+        let count = app.rows.len();
         let first = app.rows[0].key.clone();
+        press(&mut app, Key::J, false);
         let focused = app.rows[1].key.clone();
         press(&mut app, Key::E, false);
-        assert!(!app.rows.iter().any(|row| row.key == focused));
-        assert_eq!(app.rows[0].key, first);
-        let count = app.rows.len();
+        assert_eq!(app.rows.len(), count);
+
+        press(&mut app, Key::O, false);
+        press(&mut app, Key::E, false);
+        assert_eq!(app.open.as_ref(), Some(&focused));
+        assert_eq!(app.rows.len(), count);
+        press(&mut app, Key::X, false);
         press(&mut app, Key::E, true);
         assert_eq!(app.rows.len(), count);
-        press(&mut app, Key::O, false);
-        let open = app.open.clone().unwrap();
         press(&mut app, Key::E, false);
         assert!(app.open.is_none());
-        assert!(!app.rows.iter().any(|row| row.key == open));
+        assert!(app.selected.is_empty());
+        assert_eq!(app.rows.len(), count - 1);
+        assert!(!app.rows.iter().any(|row| row.key == focused));
+
+        app.cursor = 0;
+        press(&mut app, Key::X, false);
+        press(&mut app, Key::J, false);
+        let second = app.rows[1].key.clone();
+        press(&mut app, Key::X, false);
+        press(&mut app, Key::J, false);
+        let unselected = app.rows[2].key.clone();
+        press(&mut app, Key::E, false);
+        assert!(app.selected.is_empty());
+        assert_eq!(app.rows.len(), count - 3);
+        assert!(
+            !app.rows
+                .iter()
+                .any(|row| row.key == first || row.key == second)
+        );
+        assert!(app.rows.iter().any(|row| row.key == unselected));
         Ok(())
     }
 
