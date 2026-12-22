@@ -733,7 +733,54 @@ impl MailApp {
             })
             .clicked()
         {
-            self.open_row(index);
+            if ui.input(|input| input.modifiers.alt) {
+                match self.store.thread(&row.key) {
+                    Ok(messages) if !messages.is_empty() => {
+                        let text = messages
+                            .iter()
+                            .map(|message| {
+                                let mut headers = format!(
+                                    "From: {}\nTo: {}\n",
+                                    message.sender, message.recipients
+                                );
+                                for (name, value) in [
+                                    ("Cc", &message.cc),
+                                    ("Bcc", &message.bcc),
+                                    ("Reply-To", &message.reply_to),
+                                ] {
+                                    if !value.is_empty() {
+                                        headers.push_str(&format!("{name}: {value}\n"));
+                                    }
+                                }
+                                headers.push_str(&format!(
+                                    "Date: {}\nSubject: {}\n",
+                                    date_label(message.date, true),
+                                    message.subject
+                                ));
+                                if !message.files.is_empty() {
+                                    headers.push_str(&format!(
+                                        "Attachments: {}\n",
+                                        message
+                                            .files
+                                            .iter()
+                                            .map(|(_, name)| name.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    ));
+                                }
+                                format!("{headers}\n{}", message.body)
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n\n---\n\n");
+                        ui.ctx().copy_text(text);
+                        self.toast("Conversation copied", false);
+                    }
+                    Ok(_) => self.toast("Conversation is unavailable", true),
+                    Err(error) => self.toast(error.to_string(), true),
+                }
+            } else {
+                self.open_row(index);
+            }
         }
         if check_response.on_hover_text("Select thread (x)").clicked() {
             self.toggle_selected(row.key.clone());
