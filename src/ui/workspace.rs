@@ -293,7 +293,9 @@ impl MailApp {
                         {
                             if let Some(status) = self.statuses.get(&a.id) {
                                 let color = if status.failed { t.error } else { t.accent };
-                                let caption = if status.failed {
+                                let caption = if status.signed_out {
+                                    "Signed out"
+                                } else if status.failed {
                                     "Offline / sync error"
                                 } else {
                                     status.message.as_str()

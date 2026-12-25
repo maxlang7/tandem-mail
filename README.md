@@ -22,7 +22,7 @@ Screenshots use the disposable sample mailbox, with fictional messages.
 
 ## Try it
 
-Tandem is an early desktop project developed on NixOS and Wayland. Account setup currently requires existing Google OAuth credentials; there is no built-in sign-in flow or packaged download.
+Tandem is an early desktop project developed on NixOS and Wayland. Account setup currently requires existing Google OAuth credentials; there is no built-in first-time setup or packaged download.
 
 With Nix installed:
 
@@ -67,6 +67,16 @@ The default setup picks up the local Google Workspace OAuth credentials for
 Google profile email before reading or writing a mailbox. It uses the existing
 refresh tokens in place and keeps access tokens in memory. Settings shows the
 connection status for each account.
+
+When Google expires a sign-in, a bar appears above the footer. Click **Sign in**,
+approve access in the browser, and syncing resumes. Archives, label changes, and
+queued mail wait until then. You can also renew an account early from
+**Settings → Sign in again** or the command menu. Tandem requests the scopes
+already listed in the credentials file plus the Gmail ones it needs, then
+replaces the refresh token there, so other tools sharing the file keep working.
+This needs a Google OAuth client of type *Desktop app*. Google expires sign-ins
+after seven days while the OAuth app's publishing status is
+[Testing](https://developers.google.com/identity/protocols/oauth2#expiration).
 
 For other Gmail accounts, put an `accounts.json` file in the cache directory.
 Use a unique, stable ID per account and an absolute credentials path.

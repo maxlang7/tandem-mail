@@ -1,7 +1,5 @@
 use chrono::{Local, NaiveDateTime, TimeZone};
-use egui::{
-    self, Align, Align2, Context, Grid, Layout, RichText, ScrollArea, TextEdit, Ui, vec2,
-};
+use egui::{self, Align, Align2, Context, Grid, Layout, RichText, ScrollArea, TextEdit, Ui, vec2};
 
 use super::{MailApp, Modal, subject};
 use crate::{
@@ -237,6 +235,7 @@ impl MailApp {
         };
         match self.store.queue(&mut draft, &account, at) {
             Ok(id) => {
+                self.command(&account.id, Command::SendQueued);
                 self.last_queued = Some(id);
                 self.toast(format!("Queued for {}", date_label(at, true)), false);
             }
@@ -662,7 +661,7 @@ impl MailApp {
         }
         ui.add_space(7.);
         ui.separator();
-        for account in &self.accounts {
+        for account in self.accounts.clone() {
             ui.label(RichText::new(&account.email).strong());
             if let Some(status) = self.statuses.get(&account.id) {
                 ui.colored_label(
@@ -680,6 +679,9 @@ impl MailApp {
                             .size(12.),
                     );
                 }
+            }
+            if !self.demo {
+                ui.horizontal(|ui| self.sign_in_controls(ui, &account));
             }
             ui.add_space(5.);
         }
@@ -713,6 +715,7 @@ impl MailApp {
             ("Refresh mail", "Ctrl+R", 8),
             ("Keyboard shortcuts", "?", 9),
             ("Settings", "", 10),
+            ("Sign in to Google again", "", 12),
         ];
         let matches = choices
             .into_iter()
@@ -748,6 +751,7 @@ impl MailApp {
                 9 => self.set_modal(Modal::Keys),
                 10 => self.set_modal(Modal::Settings),
                 11 => self.go_to_nmrs(),
+                12 => self.sign_in_shortcut(ui.ctx()),
                 _ => {}
             }
         }

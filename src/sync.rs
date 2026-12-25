@@ -20,6 +20,8 @@ const CHUNK: usize = 6;
 #[derive(Debug)]
 pub enum Command {
     Refresh,
+    MailboxQueued,
+    SendQueued,
     Change {
         keys: Vec<ThreadKey>,
         action: Action,
@@ -39,6 +41,7 @@ pub enum Command {
 pub struct Status {
     pub message: String,
     pub failed: bool,
+    pub signed_out: bool,
     pub last_sync: Option<i64>,
 }
 
@@ -47,6 +50,7 @@ pub enum Event {
     Status(String, Status),
     Changed,
     Feedback(String, bool),
+    SignIn(String, Result<(), String>),
     Search {
         account: String,
         generation: u64,
@@ -79,6 +83,7 @@ pub fn launch(
                 display,
                 state,
                 next_mailbox_change: Instant::now(),
+                next_send: Instant::now(),
                 events: events.clone(),
                 ctx: ctx.clone(),
             };
@@ -92,6 +97,7 @@ pub fn launch(
                 Status {
                     message: error.to_string(),
                     failed: true,
+                    signed_out: false,
                     last_sync: None,
                 },
             ));
@@ -108,6 +114,7 @@ struct Worker {
     display: String,
     state: State,
     next_mailbox_change: Instant,
+    next_send: Instant,
     events: std::sync::mpsc::Sender<Event>,
     ctx: egui::Context,
 }
@@ -118,24 +125,42 @@ impl Worker {
         self.ctx.request_repaint();
     }
 
-    fn status(&self, message: String, failed: bool) {
-        if failed {
-            eprintln!("{} sync: {message}", self.display);
-        }
+    fn status(&self, message: String) {
         self.emit(Event::Status(
             self.id.clone(),
             Status {
                 message,
-                failed,
+                last_sync: self.state.last_sync,
+                ..Default::default()
+            },
+        ));
+    }
+
+    fn sync_failed(&self, message: String, error: &anyhow::Error) {
+        eprintln!("{} sync: {message}", self.display);
+        self.emit(Event::Status(
+            self.id.clone(),
+            Status {
+                message,
+                failed: true,
+                signed_out: gmail::signed_out(error),
                 last_sync: self.state.last_sync,
             },
         ));
     }
 
+    /// Report a failed action. A lost sign-in becomes a lasting prompt instead of a toast.
+    fn action_failed(&self, message: String, error: &anyhow::Error) {
+        if gmail::signed_out(error) {
+            self.sync_failed(format!("{error:#}"), error);
+        } else {
+            self.emit(Event::Feedback(message, true));
+        }
+    }
+
     async fn run(&mut self, mut rx: mpsc::UnboundedReceiver<Command>) {
         let mut next_poll = Instant::now();
         let mut next_scan = next_poll;
-        let mut next_send = next_poll;
         loop {
             self.process_mailbox_queue().await;
             if let Ok(command) = rx.try_recv() {
@@ -145,15 +170,15 @@ impl Worker {
                 }
                 continue;
             }
-            if Instant::now() >= next_send {
+            if Instant::now() >= self.next_send {
                 match self.send_due().await {
-                    Ok(()) => next_send = Instant::now() + Duration::from_secs(1),
+                    Ok(()) => self.next_send = Instant::now() + self.send_delay(),
                     Err(error) => {
-                        self.emit(Event::Feedback(
+                        self.action_failed(
                             format!("{} outbox waiting: {error}", self.display),
-                            true,
-                        ));
-                        next_send = Instant::now() + RETRY;
+                            &error,
+                        );
+                        self.next_send = Instant::now() + RETRY;
                     }
                 }
             }
@@ -165,7 +190,7 @@ impl Worker {
                         self.show_progress();
                     }
                     Err(error) => {
-                        self.status(format!("{error:#}"), true);
+                        self.sync_failed(format!("{error:#}"), &error);
                         next_poll = Instant::now() + retry_after(&error);
                         next_scan = next_poll;
                     }
@@ -175,7 +200,7 @@ impl Worker {
                 match self.scan_page().await {
                     Ok(()) => self.show_progress(),
                     Err(error) => {
-                        self.status(format!("Download paused: {error:#}"), true);
+                        self.sync_failed(format!("Download paused: {error:#}"), &error);
                         next_scan = Instant::now() + retry_after(&error);
                     }
                 }
@@ -184,10 +209,10 @@ impl Worker {
             let wake = if self.state.scan.is_some() {
                 next_poll
                     .min(next_scan)
-                    .min(next_send)
+                    .min(self.next_send)
                     .min(self.next_mailbox_change)
             } else {
-                next_poll.min(next_send).min(self.next_mailbox_change)
+                next_poll.min(self.next_send).min(self.next_mailbox_change)
             };
             tokio::select! {
                 message = rx.recv() => match message {
@@ -221,8 +246,8 @@ impl Worker {
             }
         });
         match info {
-            Ok(message) => self.status(message, false),
-            Err(error) => self.status(error.to_string(), true),
+            Ok(message) => self.status(message),
+            Err(error) => self.sync_failed(error.to_string(), &error),
         }
     }
 
@@ -439,6 +464,14 @@ impl Worker {
     async fn handle(&mut self, command: Command) -> bool {
         let result = match command {
             Command::Refresh => return true,
+            Command::MailboxQueued => {
+                self.next_mailbox_change = Instant::now();
+                return false;
+            }
+            Command::SendQueued => {
+                self.next_send = Instant::now();
+                return false;
+            }
             Command::Change { keys, action } => self.change(keys, &action).await,
             Command::Search {
                 generation,
@@ -515,7 +548,7 @@ impl Worker {
                 false,
             )),
             Ok(None) => {}
-            Err(error) => self.emit(Event::Feedback(format!("{} · {error}", self.display), true)),
+            Err(error) => self.action_failed(format!("{} · {error}", self.display), &error),
         }
         false
     }
@@ -526,13 +559,13 @@ impl Worker {
         }
         match self.apply_next_mailbox_change().await {
             Ok(true) => self.next_mailbox_change = Instant::now(),
-            Ok(false) => self.next_mailbox_change = Instant::now() + Duration::from_secs(1),
+            Ok(false) => self.next_mailbox_change = Instant::now() + POLL,
             Err(error) => {
                 self.next_mailbox_change = Instant::now() + retry_after(&error);
-                self.emit(Event::Feedback(
+                self.action_failed(
                     format!("{} · Mailbox change queued. {error}", self.display),
-                    true,
-                ));
+                    &error,
+                );
             }
         }
     }
@@ -630,6 +663,18 @@ impl Worker {
         self.store.put_filters(&self.id, &filters)?;
         self.emit(Event::Changed);
         Ok(())
+    }
+
+    // The UI wakes this worker after committing new mail. Bound the
+    // deadline so clock changes and external writes are picked up too.
+    fn send_delay(&self) -> Duration {
+        match self.store.next_send_due(&self.id) {
+            Ok(Some(due)) => {
+                Duration::from_millis(due.saturating_sub(store::now()).max(0) as u64).min(POLL)
+            }
+            Ok(None) => POLL,
+            Err(_) => RETRY,
+        }
     }
 
     async fn send_due(&mut self) -> Result<()> {

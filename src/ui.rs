@@ -5,6 +5,7 @@ mod fixtures;
 mod labels;
 mod luna_reply;
 mod recipients;
+mod sign_in;
 mod theme;
 mod workspace;
 
@@ -90,6 +91,7 @@ pub struct MailApp {
     events: mpsc::Receiver<Event>,
     event_tx: mpsc::Sender<Event>,
     statuses: HashMap<String, Status>,
+    sign_ins: HashMap<String, sign_in::Pending>,
     theme: Theme,
     demo: bool,
     view: View,
@@ -150,6 +152,7 @@ impl MailApp {
                     Status {
                         message: "Sample mailbox".into(),
                         failed: false,
+                        signed_out: false,
                         last_sync: None,
                     },
                 );
@@ -160,6 +163,7 @@ impl MailApp {
                     Status {
                         message: "Connecting to Gmail".into(),
                         failed: false,
+                        signed_out: false,
                         last_sync: time,
                     },
                 );
@@ -176,6 +180,7 @@ impl MailApp {
             events,
             event_tx,
             statuses,
+            sign_ins: HashMap::new(),
             theme,
             demo,
             view: View::Inbox,
@@ -282,6 +287,7 @@ impl MailApp {
                     self.toast(message, error);
                     self.dirty = true;
                 }
+                Event::SignIn(id, result) => self.signed_in(&id, result),
                 Event::Search {
                     account,
                     generation,
@@ -532,6 +538,13 @@ impl MailApp {
                     false,
                 ),
                 Ok(queued) => {
+                    let accounts = queued
+                        .iter()
+                        .map(|key| &key.account)
+                        .collect::<std::collections::HashSet<_>>();
+                    for account in accounts {
+                        self.command(account, Command::MailboxQueued);
+                    }
                     if action.inbox_override() == Some(false) {
                         let archived_at = Instant::now();
                         for key in queued {
@@ -1027,6 +1040,7 @@ impl MailApp {
         self.header(ctx);
         self.sidebar(ctx);
         self.footer(ctx);
+        self.sign_in_banner(ctx);
         self.workspace(ctx);
         if !self.demo {
             self.reader_content.warm(ctx, &self.runtime, &self.path);
@@ -1034,9 +1048,18 @@ impl MailApp {
         self.archive_undo(ctx);
         self.compose(ctx);
         self.dialogs(ctx);
-        ctx.request_repaint_after(Duration::from_secs(1));
-        if self.loaded_at.elapsed() > Duration::from_secs(30) {
-            self.reload();
+        if let Some((_, _, since)) = &self.notify {
+            ctx.request_repaint_after(Duration::from_secs(12).saturating_sub(since.elapsed()));
+        }
+        // Sync and user actions wake us directly. Refresh time-dependent
+        // rows (including snoozes) on focus or while the mailbox is active.
+        if !self.demo && ctx.input(|input| input.focused) {
+            let interval = Duration::from_secs(30);
+            if self.loaded_at.elapsed() >= interval {
+                self.reload();
+                ctx.request_repaint();
+            }
+            ctx.request_repaint_after(interval.saturating_sub(self.loaded_at.elapsed()));
         }
     }
 }
@@ -1149,6 +1172,54 @@ mod tests {
             draft.formatting[0].style.link.as_deref(),
             Some("https://example.com/")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn signing_in_clears_the_prompt_and_resumes_queued_work() -> anyhow::Result<()> {
+        let path = std::path::PathBuf::from(":memory:");
+        let accounts = crate::model::accounts(std::path::Path::new("/tmp"), &path)?;
+        let ctx = egui::Context::default();
+        let mut app = MailApp::new(
+            &ctx,
+            Store::open(&path)?,
+            path,
+            accounts,
+            tokio::runtime::Runtime::new()?,
+            true,
+        );
+        let (sender, mut worker) = tokio::sync::mpsc::unbounded_channel();
+        app.workers.insert("cmu".into(), sender);
+        let shows_prompt = |app: &mut MailApp| {
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1200., 900.))),
+                    ..Default::default()
+                },
+                |ctx| app.frame(ctx),
+            );
+            output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.galley.text().starts_with("Google signed you out of mlanghor@"))
+            })
+        };
+        assert!(!shows_prompt(&mut app));
+        app.event_tx.send(crate::sync::Event::Status(
+            "cmu".into(),
+            crate::sync::Status {
+                message: "Signed out".into(),
+                failed: true,
+                signed_out: true,
+                last_sync: None,
+            },
+        ))?;
+        assert!(shows_prompt(&mut app));
+        app.event_tx
+            .send(crate::sync::Event::SignIn("cmu".into(), Ok(())))?;
+        assert!(!shows_prompt(&mut app));
+        assert!(matches!(worker.try_recv(), Ok(Command::MailboxQueued)));
+        assert!(matches!(worker.try_recv(), Ok(Command::SendQueued)));
+        assert!(matches!(worker.try_recv(), Ok(Command::Refresh)));
         Ok(())
     }
 

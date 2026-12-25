@@ -1062,6 +1062,14 @@ impl Store {
         Ok(draft)
     }
 
+    pub fn next_send_due(&self, account: &str) -> Result<Option<i64>> {
+        Ok(self.0.query_row(
+            "SELECT MIN(due) FROM outbox WHERE account=?1 AND status='queued'",
+            [account],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn send_waiting(&self, account: &str) -> Result<bool> {
         Ok(self.0.query_row(
             "SELECT EXISTS (SELECT 1 FROM outbox WHERE account=?1 AND status='queued' AND due<=?2)",

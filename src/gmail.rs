@@ -9,7 +9,8 @@ use tokio::sync::Mutex;
 
 use crate::model::{Account, Action, Filter, Label, RemoteMessage};
 
-const BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
+pub const BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
+pub const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 
 #[derive(Debug)]
 pub struct ApiError(StatusCode, String);
@@ -29,6 +30,28 @@ pub fn bad_request(err: &anyhow::Error) -> bool {
 pub fn missing(err: &anyhow::Error) -> bool {
     err.downcast_ref::<ApiError>()
         .is_some_and(|e| e.0 == StatusCode::NOT_FOUND)
+}
+
+/// The saved Google sign-in no longer works. Only the user can fix it.
+#[derive(Debug)]
+struct SignedOut(String);
+
+impl std::fmt::Display for SignedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for SignedOut {}
+
+pub fn signed_out(err: &anyhow::Error) -> bool {
+    err.is::<SignedOut>()
+        || err.downcast_ref::<ApiError>().is_some_and(|error| {
+            error.0 == StatusCode::FORBIDDEN
+                && error
+                    .1
+                    .to_ascii_lowercase()
+                    .contains("insufficient authentication scopes")
+        })
 }
 
 pub const QUOTA_PAUSE: Duration = Duration::from_secs(65);
@@ -55,6 +78,7 @@ pub fn rate_limited(err: &anyhow::Error) -> bool {
 
 pub fn retryable_change(err: &anyhow::Error) -> bool {
     rate_limited(err)
+        || signed_out(err)
         || err.is::<reqwest::Error>()
         || err.downcast_ref::<ApiError>().is_some_and(|error| {
             error.0.is_server_error() || error.0 == StatusCode::REQUEST_TIMEOUT
@@ -62,11 +86,13 @@ pub fn retryable_change(err: &anyhow::Error) -> bool {
 }
 
 #[derive(Deserialize)]
-struct Credentials {
-    client_id: String,
-    client_secret: String,
-    refresh_token: String,
+pub struct Credentials {
+    pub client_id: String,
+    pub client_secret: String,
+    refresh_token: Option<String>,
     token_uri: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -182,9 +208,7 @@ impl Gmail {
         {
             return Ok(current.clone());
         }
-        let credentials: Credentials =
-            serde_json::from_slice(&read_credentials(&self.account.credentials)?)?;
-        const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+        let credentials = read_credentials(&self.account.credentials)?;
         ensure!(
             matches!(
                 credentials.token_uri.as_deref(),
@@ -192,6 +216,13 @@ impl Gmail {
             ),
             "Unsupported Google token endpoint"
         );
+        let signed_out = || {
+            SignedOut(format!(
+                "Google needs you to sign in to {} again. Use Sign in in Tandem Mail.",
+                self.account.email
+            ))
+        };
+        let refresh_token = credentials.refresh_token.ok_or_else(signed_out)?;
         let response = self
             .client
             .post(TOKEN_URL)
@@ -199,33 +230,25 @@ impl Gmail {
                 ("grant_type", "refresh_token"),
                 ("client_id", credentials.client_id.as_str()),
                 ("client_secret", credentials.client_secret.as_str()),
-                ("refresh_token", credentials.refresh_token.as_str()),
+                ("refresh_token", refresh_token.as_str()),
             ])
             .send()
             .await?;
         if !response.status().is_success() {
             let status = response.status();
+            let body: Value = response.json().await.unwrap_or_default();
+            let reason = body["error"].as_str().unwrap_or("unknown error");
+            if reason == "invalid_grant" {
+                return Err(signed_out().into());
+            }
             anyhow::bail!(
-                "Google authorization failed for {} ({}). Renew the local Workspace sign-in if access was revoked.",
+                "Google authorization failed for {} ({} {reason})",
                 self.account.email,
                 status.as_u16()
             );
         }
         let new: Token = response.json().await?;
-        let profile = self
-            .client
-            .get(format!("{BASE}/profile"))
-            .bearer_auth(&new.access_token)
-            .send()
-            .await?;
-        let profile: Profile = response_json(profile).await?;
-        ensure!(
-            profile
-                .email_address
-                .eq_ignore_ascii_case(&self.account.email),
-            "Google authorized a different account than {}",
-            self.account.email
-        );
+        verify_email(&self.client, BASE, &new.access_token, &self.account.email).await?;
         *token = Some((
             new.access_token.clone(),
             Instant::now() + Duration::from_secs(new.expires_in),
@@ -411,9 +434,27 @@ fn segment(id: &str) -> Result<&str> {
     Ok(id)
 }
 
-fn read_credentials(path: &Path) -> Result<Vec<u8>> {
-    std::fs::read(path)
-        .with_context(|| format!("No local Gmail authorization at {}", path.display()))
+pub fn read_credentials(path: &Path) -> Result<Credentials> {
+    let file = std::fs::read(path)
+        .with_context(|| format!("No local Gmail authorization at {}", path.display()))?;
+    serde_json::from_slice(&file)
+        .with_context(|| format!("Unreadable Gmail authorization at {}", path.display()))
+}
+
+pub async fn verify_email(client: &Client, base: &str, token: &str, email: &str) -> Result<()> {
+    let response = client
+        .get(format!("{base}/profile"))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    let profile: Profile = response_json(response).await?;
+    if !profile.email_address.eq_ignore_ascii_case(email) {
+        return Err(SignedOut(format!(
+            "Google signed in a different account. Choose {email} on the Google page"
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 async fn response_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {

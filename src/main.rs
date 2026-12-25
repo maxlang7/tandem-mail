@@ -1,3 +1,4 @@
+mod auth;
 mod compose_format;
 mod gmail;
 #[cfg(target_os = "linux")]

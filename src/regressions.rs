@@ -257,11 +257,14 @@ fn draft_snapshot_round_trips_reply_headers_and_offline_attachments() -> anyhow:
         },
     });
 
-    let queued = store.queue(&mut draft, &account, now() + 60_000)?;
+    let due = now() + 60_000;
+    let queued = store.queue(&mut draft, &account, due)?;
+    assert_eq!(store.next_send_due(&account.id)?, Some(due));
     assert!(store.drafts()?.is_empty());
     assert!(!store.send_waiting(&account.id)?);
     assert!(store.next_send(&account.id)?.is_none());
     let restored = store.cancel_send(queued)?.unwrap();
+    assert_eq!(store.next_send_due(&account.id)?, None);
     assert_eq!(restored.body, draft.body);
     assert_eq!(restored.formatting, draft.formatting);
 
