@@ -1,5 +1,5 @@
 //! Wayland window. GTK owns the surface so the HTML reader is a real child
-//! widget: WebKit composites on a subsurface and egui does not copy pixels.
+//! widget: GTK draws WebKit's output over egui, and egui does not copy pixels.
 
 use std::{
     cell::{Cell, RefCell},

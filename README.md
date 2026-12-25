@@ -39,8 +39,8 @@ nix-shell --run 'cargo run --locked -j 3'
 ```
 
 The shell supplies Rust, GTK 4, WebKitGTK 6, graphics libraries, and a bold font.
-The window and the inline HTML reader are native Wayland clients. WebKit is a
-child surface of the mail window, so the compositor composites it directly.
+The window is a native Wayland client. The inline HTML reader is a WebKit widget
+inside it, and GTK draws both on the same surface.
 Tandem does not open an X11 connection. Message links open in Brave, which
 must be available on `PATH`. Platforms other than Linux are untested.
 
