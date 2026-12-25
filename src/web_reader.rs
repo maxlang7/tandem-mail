@@ -13,7 +13,8 @@ use reqwest::Url;
 use webkit6::prelude::*;
 use webkit6::{
     ContextMenuAction, LoadEvent, NavigationPolicyDecision, NavigationType, NetworkSession,
-    PolicyDecisionType, UserContentInjectedFrames, UserStyleLevel, UserStyleSheet, WebView,
+    PolicyDecisionType, UserContentInjectedFrames, UserScript, UserScriptInjectionTime,
+    UserStyleLevel, UserStyleSheet, WebView,
 };
 
 use crate::{html_mail::Document, message_body::web_url, ui::Theme};
@@ -23,6 +24,64 @@ fn bridge_id() -> Id {
     Id::new("web-reader")
 }
 const WORLD: &str = "tandem-reader";
+
+// The Wayland subsurface delivers the wheel to the page, not to GTK. The
+// listener has to live in the page's own world so preventDefault runs.
+// The outer egui scroll area owns the offset. A wheel still moves the
+// document under the fixed-size view, which paints as an empty pane, so
+// snap the document back to the attribute egui last wrote.
+const INPUT_BRIDGE: &str = r#"(() => {
+    if (window.tandemInputBridge) return;
+    window.tandemInputBridge = true;
+    const target = () => {
+        const value = Number(document.documentElement && document.documentElement.getAttribute("data-tandem-scroll"));
+        return Number.isFinite(value) ? value : 0;
+    };
+    let snapping = false;
+    const snap = () => {
+        if (snapping) return;
+        const top = target();
+        const root = document.scrollingElement || document.documentElement;
+        if (!root || Math.abs((root.scrollTop || 0) - top) <= 1) return;
+        snapping = true;
+        root.scrollTop = top;
+        window.scrollTo(0, top);
+        snapping = false;
+    };
+    window.addEventListener("scroll", snap, true);
+    const post = (delta) => {
+        if (!delta || !Number.isFinite(delta)) return;
+        window.webkit.messageHandlers.wheel.postMessage(String(delta));
+    };
+    window.addEventListener("wheel", (event) => {
+        let delta = event.deltaY;
+        if (event.deltaMode === 1) delta *= 48;
+        else if (event.deltaMode === 2) delta *= window.innerHeight || 480;
+        if (!delta) return;
+        event.preventDefault();
+        snap();
+        post(delta);
+    }, { capture: true, passive: false });
+    window.addEventListener("keydown", (event) => {
+        if (event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return;
+        let delta = 0;
+        if (event.key === "ArrowDown") delta = 48;
+        else if (event.key === "ArrowUp") delta = -48;
+        else if ((event.key === "PageDown" || event.key === " ") && !event.shiftKey) delta = 520;
+        else if (event.key === "PageUp" || (event.key === " " && event.shiftKey)) delta = -520;
+        else return;
+        event.preventDefault();
+        snap();
+        post(delta);
+    }, { capture: true });
+})();"#;
+
+fn scroll_script(scroll_top: f32) -> String {
+    format!(
+        "document.documentElement.setAttribute('data-tandem-scroll', '{scroll_top}');
+         window.scrollTo(0, {scroll_top});"
+    )
+}
 
 #[derive(Clone, Copy)]
 enum Layout {
@@ -129,6 +188,7 @@ pub struct Reader {
     wake: Rc<dyn Fn()>,
     focus_egui: Rc<dyn Fn()>,
     scroll_area: Option<ScrollArea>,
+    reapply_scroll: bool,
 }
 
 #[derive(Default)]
@@ -150,18 +210,13 @@ impl Reader {
             wake,
             focus_egui,
             scroll_area: None,
+            reapply_scroll: false,
         }
     }
 
     pub fn begin_frame(&mut self, ctx: &Context) -> Vec<Url> {
-        // GTK and the mail window share the UI thread.
-        let main = glib::MainContext::default();
-        for _ in 0..64 {
-            if !main.iteration(false) {
-                break;
-            }
-        }
         let delta = self.input.wheel.replace(0.);
+        self.reapply_scroll = delta != 0.;
         if delta != 0.
             && let Some(area) = self.scroll_area
         {
@@ -188,7 +243,7 @@ impl Reader {
         self.input.links.take()
     }
 
-    pub fn end_frame(&mut self, ctx: &Context, covered: bool) {
+    pub fn end_frame(reader: &Rc<RefCell<Self>>, ctx: &Context, covered: bool) {
         let Some(frame) = ctx.data_mut(|data| {
             let frame = data.get_temp::<FrameState>(bridge_id());
             data.remove::<FrameState>(bridge_id());
@@ -196,7 +251,17 @@ impl Reader {
         }) else {
             return;
         };
+        // GLArea renders during GTK snapshot. Changing sibling allocations
+        // there makes GTK skip the HTML overlay for that frame.
+        let reader = reader.clone();
+        let ctx = ctx.clone();
+        glib::idle_add_local_once(move || reader.borrow_mut().present(&ctx, frame, covered));
+    }
+
+    fn present(&mut self, ctx: &Context, frame: FrameState, covered: bool) {
         self.scroll_area = frame.scroll;
+        let reapply = self.reapply_scroll;
+        self.reapply_scroll = false;
         // Keep one WebKit view warm across thread changes. A thread can still
         // have several independently expanded messages.
         self.views
@@ -249,7 +314,7 @@ impl Reader {
                     }
                 }
             };
-            page.show(&body, visible);
+            page.show(&body, visible, reapply);
         }
     }
 }
@@ -262,10 +327,11 @@ struct Page {
     layout: Rc<Cell<Layout>>,
     generation: Rc<Cell<u32>>,
     scroll_top: Rc<Cell<f32>>,
+    wake: Rc<dyn Fn()>,
     loading_since: Option<Instant>,
     document: Option<Arc<Document>>,
     colors: Option<(bool, bool)>,
-    bounds: Option<([i32; 4], [i32; 4])>,
+    bounds: Option<[i32; 4]>,
     visible: bool,
 }
 
@@ -281,8 +347,7 @@ impl Page {
         let view = WebView::builder().network_session(session).build();
         view.set_focusable(true);
         view.set_focus_on_click(true);
-        let settings =
-            WebViewExt::settings(&view).context("WebKit settings unavailable")?;
+        let settings = WebViewExt::settings(&view).context("WebKit settings unavailable")?;
         settings.set_enable_javascript_markup(false);
         settings.set_enable_dns_prefetching(false);
         settings.set_enable_developer_extras(false);
@@ -292,12 +357,12 @@ impl Page {
         settings.set_allow_modal_dialogs(false);
         settings.set_javascript_can_open_windows_automatically(false);
 
-        connect_input(&view, input, wake, focus_egui);
+        let clip = gtk4::Fixed::new();
+        connect_input(&view, &clip, input, wake, focus_egui)?;
         let layout = Rc::new(Cell::new(Layout::Loading));
         let generation = Rc::new(Cell::new(0));
         let scroll_top = Rc::new(Cell::new(0.));
         connect_layout(&view, &layout, &generation, &scroll_top, ctx)?;
-        let clip = gtk4::Fixed::new();
         clip.set_overflow(gtk4::Overflow::Hidden);
         clip.set_halign(gtk4::Align::Start);
         clip.set_valign(gtk4::Align::Start);
@@ -311,6 +376,7 @@ impl Page {
             layout,
             generation,
             scroll_top,
+            wake: wake.clone(),
             loading_since: None,
             document: None,
             colors: None,
@@ -319,7 +385,7 @@ impl Page {
         })
     }
 
-    fn show(&mut self, body: &Body, visible: Rect) {
+    fn show(&mut self, body: &Body, visible: Rect, reapply: bool) {
         let edges = |rect: Rect| {
             [rect.left(), rect.top(), rect.right(), rect.bottom()].map(|point| point.round() as i32)
         };
@@ -328,33 +394,27 @@ impl Page {
             self.hide();
             return;
         }
-        // Allocate at most two reading panes of native content. The outer
-        // scroll area can still represent the full document.
-        let page_height = body.clip.height().max(480.);
-        let view_height = body.rect.height().min(page_height * 2.);
-        let visible_offset = visible.top() - body.rect.top();
-        let section = (visible_offset / page_height).floor() * page_height;
-        let scroll_top = section.min(body.rect.height() - view_height).max(0.);
-        let mut viewport = body.rect;
-        viewport.min.y += scroll_top;
-        viewport.max.y = viewport.min.y + view_height;
-        let rect = edges(viewport);
-        if self.bounds != Some((rect, clip)) {
+        // GtkFixed cannot clip a Wayland subsurface, so the view is exactly the
+        // visible rectangle and the document moves with scrollTop.
+        let scroll_top = (visible.top() - body.rect.top()).max(0.).round();
+        let bounds_changed = self.bounds != Some(clip);
+        if bounds_changed {
             let width = (clip[2] - clip[0]).max(1);
             let height = (clip[3] - clip[1]).max(1);
+            let old_size = self
+                .bounds
+                .map(|bounds| (bounds[2] - bounds[0], bounds[3] - bounds[1]));
             self.clip.set_margin_start(clip[0]);
             self.clip.set_margin_top(clip[1]);
-            self.clip.set_size_request(width, height);
-            self.clip.move_(
-                &self.view,
-                (rect[0] - clip[0]) as f64,
-                (rect[1] - clip[1]) as f64,
-            );
-            self.view.set_size_request(
-                (rect[2] - rect[0]).max(1),
-                (rect[3] - rect[1]).max(1),
-            );
-            self.bounds = Some((rect, clip));
+            // Resizing drops the Wayland surface. A same-size move must not
+            // do that, and a real resize needs another frame before it paints.
+            if old_size != Some((width, height)) {
+                self.clip.set_size_request(width, height);
+                self.view.set_size_request(width, height);
+                let wake = self.wake.clone();
+                glib::idle_add_local_once(move || wake());
+            }
+            self.bounds = Some(clip);
         }
         if self.colors != Some((body.theme.dark, body.original_colors)) {
             apply_colors(&self.view, body.theme, body.original_colors);
@@ -378,11 +438,8 @@ impl Page {
             self.view.load_html(&html, None);
             self.document = Some(body.document.clone());
             self.loading_since = Some(Instant::now());
-        } else if scroll_changed && !self.view.is_loading() {
-            self.view.evaluate_javascript(
-                &format!("window.tandemScrollTop = {scroll_top}; window.scrollTo(window.scrollX, {scroll_top});"),
-                Some(WORLD), None, gtk4::gio::Cancellable::NONE, |_| {},
-            );
+        } else if (scroll_changed || bounds_changed || reapply) && !self.view.is_loading() {
+            self.apply_scroll();
         }
         if matches!(self.layout.get(), Layout::Loading)
             && self
@@ -403,6 +460,17 @@ impl Page {
     fn reset(&mut self) {
         self.layout.set(Layout::Loading);
         self.document = None;
+        self.scroll_top.set(0.);
+    }
+
+    fn apply_scroll(&self) {
+        self.view.evaluate_javascript(
+            &scroll_script(self.scroll_top.get()),
+            Some(WORLD),
+            None,
+            gtk4::gio::Cancellable::NONE,
+            |_| {},
+        );
     }
 
     fn hide(&mut self) {
@@ -421,10 +489,11 @@ impl Drop for Page {
 
 fn connect_input(
     view: &WebView,
+    clip: &gtk4::Fixed,
     input: &Rc<Input>,
     wake: &Rc<dyn Fn()>,
     focus_egui: &Rc<dyn Fn()>,
-) {
+) -> Result<()> {
     let links = input.clone();
     let wake_for_links = wake.clone();
     view.connect_decide_policy(move |_, decision, kind| {
@@ -477,7 +546,8 @@ fn connect_input(
         wake_for_scroll();
         glib::Propagation::Stop
     });
-    view.add_controller(scroll);
+    // Capture on the parent before WebKit can start its own scroll gesture.
+    clip.add_controller(scroll);
 
     let focus = view.clone();
     let click = gtk4::GestureClick::new();
@@ -488,6 +558,8 @@ fn connect_input(
     view.add_controller(click);
 
     let input = input.clone();
+    let wake_keys = wake.clone();
+    let wheel_input = input.clone();
     let focus_egui = focus_egui.clone();
     let keys = gtk4::EventControllerKey::new();
     keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
@@ -513,11 +585,12 @@ fn connect_input(
             };
             if delta != 0. {
                 input.wheel.set(input.wheel.get() + delta);
-                focus_egui();
+                wake_keys();
+                // Stay in the message so the next Page Up or Page Down still scrolls it.
                 return glib::Propagation::Stop;
             }
         }
-        let Some(key) = name.as_deref().and_then(egui::Key::from_name) else {
+        let Some(key) = name.as_deref().and_then(crate::host::egui_key) else {
             return glib::Propagation::Proceed;
         };
         input.keys.borrow_mut().push(egui::Event::Key {
@@ -536,7 +609,31 @@ fn connect_input(
         focus_egui();
         glib::Propagation::Stop
     });
-    view.add_controller(keys);
+    clip.add_controller(keys);
+
+    let Some(manager) = view.user_content_manager() else {
+        anyhow::bail!("WebKit content manager unavailable");
+    };
+    let wake_for_page = wake.clone();
+    manager.connect_script_message_received(Some("wheel"), move |_, value| {
+        let delta = value.to_str().parse::<f32>().unwrap_or(0.);
+        if delta.is_finite() && delta != 0. {
+            wheel_input.wheel.set(wheel_input.wheel.get() + delta);
+            wake_for_page();
+        }
+    });
+    ensure!(
+        manager.register_script_message_handler("wheel", None),
+        "Could not set up HTML scroll input"
+    );
+    manager.add_script(&UserScript::new(
+        INPUT_BRIDGE,
+        UserContentInjectedFrames::TopFrame,
+        UserScriptInjectionTime::Start,
+        &[],
+        &[],
+    ));
+    Ok(())
 }
 
 fn connect_layout(
@@ -581,21 +678,30 @@ fn connect_layout(
             let expected_generation = document_generation.get();
             let generation = document_generation.clone();
             view.evaluate_javascript(
-                &format!("window.tandemScrollTop = {}; {}", scroll_top.get(), r#"(() => {
+                &format!("document.documentElement.setAttribute('data-tandem-scroll', '{top}'); {}", r#"(() => {
                     const generation = document.querySelector('meta[name="tandem-layout"]')?.content;
                     if (!generation) return;
+                    const root = () => document.scrollingElement || document.documentElement;
                     const report = () => {
-                        const height = Math.max(document.body.offsetHeight, document.body.scrollHeight);
+                        // Root scrollHeight includes the viewport and would grow
+                        // by the padding on every resize of a short email.
+                        const height = Math.max(
+                            1,
+                            document.body ? document.body.offsetHeight : 0,
+                            document.body ? document.body.scrollHeight : 0,
+                        );
                         window.webkit.messageHandlers.height.postMessage(generation + ":" + Math.ceil(height + 16));
                     };
-                    new ResizeObserver(report).observe(document.body);
+                    if (document.body) new ResizeObserver(report).observe(document.body);
                     const reflow = () => {
-                        window.scrollTo(window.scrollX, window.tandemScrollTop);
+                        const top = Number(document.documentElement.getAttribute("data-tandem-scroll")) || 0;
+                        root().scrollTop = top;
+                        window.scrollTo(0, top);
                         report();
                     };
                     window.addEventListener("resize", reflow);
                     reflow();
-                })();"#),
+                })();"#, top = scroll_top.get()),
                 Some(WORLD), None, gtk4::gio::Cancellable::NONE,
                 move |result| {
                     if let Err(error) = result && generation.get() == expected_generation {
@@ -621,7 +727,7 @@ fn apply_colors(view: &WebView, theme: Theme, original: bool) {
     let css_color =
         |color: Color32| format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b());
     let mut css = String::from(
-        "html { overflow-y: hidden !important; scroll-behavior: auto !important; }
+        "html { overflow-y: hidden !important; scrollbar-width: none !important; scroll-behavior: auto !important; }
          body { display: flow-root !important; }",
     );
     if original {
@@ -672,6 +778,14 @@ fn apply_colors(view: &WebView, theme: Theme, original: bool) {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+        time::{Duration, Instant},
+    };
+
+    use anyhow::{Result, ensure};
+
     use super::*;
 
     #[test]
@@ -722,14 +836,39 @@ mod tests {
             rect: clip,
             clip,
         };
-        view.show(&body, clip);
+        view.show(&body, clip, false);
         wait_until(|| matches!(view.layout.get(), Layout::Ready(_)))?;
         let Layout::Ready(height) = view.layout.get() else {
             unreachable!()
         };
         assert!(height > 10_000.);
+        let wheeled = Rc::new(Cell::new(false));
+        let flag = wheeled.clone();
+        view.view.evaluate_javascript(
+            r#"document.documentElement.dispatchEvent(new WheelEvent("wheel", { deltaY: 96, deltaMode: 0, bubbles: true, cancelable: true })); "ok""#,
+            None,
+            None,
+            gtk4::gio::Cancellable::NONE,
+            move |value| flag.set(value.is_ok()),
+        );
+        wait_until(|| wheeled.get())?;
+        let delta = reader.input.wheel.get();
+        assert!((delta - 96.).abs() < 1., "wheel delta {delta}");
+        reader.input.wheel.set(0.);
+        let parked = Rc::new(RefCell::new(None));
+        let result = parked.clone();
+        view.view.evaluate_javascript(
+            "String(scrollY)",
+            None,
+            None,
+            gtk4::gio::Cancellable::NONE,
+            move |value| *result.borrow_mut() = Some(value),
+        );
+        wait_until(|| parked.borrow().is_some())?;
+        let parked = parked.take().unwrap()?.to_str().parse::<f64>()?;
+        assert!(parked < 40., "wheel left the page at {parked}");
         body.rect.min.y = 300. - height;
-        view.show(&body, clip);
+        view.show(&body, clip, false);
 
         let measured = Rc::new(RefCell::new(None));
         let result = measured.clone();
@@ -749,8 +888,22 @@ mod tests {
         let result = measured.take().unwrap()?.to_str();
         let result: serde_json::Value = serde_json::from_str(&result)?;
         assert!(result["scroll"].as_f64().unwrap() > 8_200., "{result}");
-        assert!(result["viewport"].as_f64().unwrap() <= 960., "{result}");
+        let viewport = result["viewport"].as_f64().unwrap();
+        assert!(viewport > 100. && viewport <= 360., "{result}");
         assert_eq!(result["background"], "rgb(40, 40, 40)");
+        body.rect.min.y = 0.;
+        view.show(&body, clip, false);
+        let restored = Rc::new(RefCell::new(None));
+        let result = restored.clone();
+        view.view.evaluate_javascript(
+            "String(scrollY)",
+            Some(WORLD),
+            None,
+            gtk4::gio::Cancellable::NONE,
+            move |value| *result.borrow_mut() = Some(value),
+        );
+        wait_until(|| restored.borrow().is_some())?;
+        assert_eq!(restored.take().unwrap()?.to_str(), "0");
         Ok(())
     }
 }

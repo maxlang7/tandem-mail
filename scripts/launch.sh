@@ -25,10 +25,10 @@ if [ -z "${TANDEM_MAIL_DIR:-}" ] && [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] &&
         first(.[] | select(.class == "io.tandem_mail.TandemMail" and .mapped)) // empty
     ' 2>/dev/null) || client=
     if [ -n "$client" ]; then
-        window=$(printf '%s\n' "$client" | jq -r .address)
+        window=$(printf '%s\n' "$client" | jq -c '"address:" + .address')
         workspace=$(printf '%s\n' "$client" | jq -r .workspace.name)
         if [ "${1:-}" = "--scratchpad" ] && [ "$workspace" != "special:email" ]; then
-            hyprctl dispatch movetoworkspacesilent "special:email,address:$window" >/dev/null
+            hyprctl eval "hl.dispatch(hl.dsp.window.move({window=$window, workspace='special:email', follow=false}))" >/dev/null
             workspace=special:email
         fi
         case "$workspace" in
@@ -36,11 +36,12 @@ if [ -z "${TANDEM_MAIL_DIR:-}" ] && [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] &&
                 if ! hyprctl monitors -j | jq -e --arg name "$workspace" '
                     any(.[]; .specialWorkspace.name == $name)
                 ' >/dev/null; then
-                    hyprctl dispatch togglespecialworkspace "${workspace#special:}" >/dev/null
+                    special=$(printf '%s' "${workspace#special:}" | jq -Rs .)
+                    hyprctl eval "hl.dispatch(hl.dsp.workspace.toggle_special($special))" >/dev/null
                 fi
                 ;;
         esac
-        if hyprctl dispatch focuswindow "address:$window" >/dev/null 2>&1; then
+        if hyprctl eval "hl.dispatch(hl.dsp.focus({window=$window}))" >/dev/null 2>&1; then
             exit 0
         fi
     fi

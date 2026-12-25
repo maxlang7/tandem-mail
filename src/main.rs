@@ -1,5 +1,7 @@
 mod compose_format;
 mod gmail;
+#[cfg(target_os = "linux")]
+mod host;
 mod html_mail;
 mod luna;
 mod mcp;
@@ -12,8 +14,6 @@ mod search;
 mod store;
 mod sync;
 mod ui;
-#[cfg(target_os = "linux")]
-mod host;
 #[cfg(target_os = "linux")]
 mod web_reader;
 
@@ -98,11 +98,11 @@ fn main() -> Result<()> {
         });
         let mut desktop = Desktop {
             state: DesktopState::Loading(rx),
-            reader: Some(web_reader::Reader::new(
+            reader: std::rc::Rc::new(std::cell::RefCell::new(web_reader::Reader::new(
                 &embed.overlay,
                 embed.wake,
                 embed.focus_egui,
-            )),
+            ))),
         };
         Box::new(move |ctx| desktop.ui(ctx))
     })
@@ -121,7 +121,7 @@ enum DesktopState {
 
 struct Desktop {
     state: DesktopState,
-    reader: Option<web_reader::Reader>,
+    reader: std::rc::Rc<std::cell::RefCell<web_reader::Reader>>,
 }
 
 impl Desktop {
@@ -139,18 +139,15 @@ impl Desktop {
         }
 
         if let DesktopState::Ready(mailbox) = &mut self.state {
-            if let Some(reader) = &mut self.reader {
-                for url in reader.begin_frame(ctx) {
-                    mailbox.app.open_mail_link(&url);
-                }
+            for url in self.reader.borrow_mut().begin_frame(ctx) {
+                mailbox.app.open_mail_link(&url);
             }
             mailbox.app.frame(ctx);
-            if let Some(reader) = &mut self.reader {
-                reader.end_frame(
-                    ctx,
-                    mailbox.app.reader_is_covered() || egui::Popup::is_any_open(ctx),
-                );
-            }
+            web_reader::Reader::end_frame(
+                &self.reader,
+                ctx,
+                mailbox.app.reader_is_covered() || egui::Popup::is_any_open(ctx),
+            );
             return;
         }
         egui::CentralPanel::default()

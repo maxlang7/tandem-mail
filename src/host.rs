@@ -325,7 +325,7 @@ fn install_input(
 ) {
     let im = gtk4::IMMulticontext::new();
     let keys = gtk4::EventControllerKey::new();
-    keys.set_im_context(Some(&im));
+    im.set_client_widget(Some(area));
     im.connect_commit({
         let events = events.clone();
         let wake = wake.clone();
@@ -344,7 +344,9 @@ fn install_input(
         let wake = wake.clone();
         let im = im.clone();
         move |controller, key, _code, state| {
-            on_key(true, controller, &im, key, state, &events, &modifiers, &wake);
+            on_key(
+                true, controller, &im, key, state, &events, &modifiers, &wake,
+            );
             Propagation::Stop
         }
     });
@@ -355,14 +357,7 @@ fn install_input(
         let im = im.clone();
         move |controller, key, _code, state| {
             on_key(
-                false,
-                controller,
-                &im,
-                key,
-                state,
-                &events,
-                &modifiers,
-                &wake,
+                false, controller, &im, key, state, &events, &modifiers, &wake,
             );
         }
     });
@@ -443,9 +438,7 @@ fn install_input(
             if !active {
                 modifiers.set(egui::Modifiers::NONE);
             }
-            events
-                .borrow_mut()
-                .push(egui::Event::WindowFocused(active));
+            events.borrow_mut().push(egui::Event::WindowFocused(active));
             wake();
         }
     });
@@ -463,11 +456,6 @@ fn on_key(
 ) {
     let mods = mods_from(state);
     modifiers.set(mods);
-    if controller.current_event().is_some_and(|event| {
-        im.upcast_ref::<gtk4::IMContext>().filter_keypress(&event)
-    }) {
-        return;
-    }
     let named = key.name().and_then(|name| egui_key(name.as_str()));
     if pressed && mods.command && !mods.shift && !mods.alt {
         match named {
@@ -499,7 +487,16 @@ fn on_key(
             modifiers: mods,
         });
     }
-    if pressed && !mods.ctrl && let Some(ch) = key.to_unicode() && !ch.is_control() {
+    // Deliver shortcuts even when GTK commits the same key as text.
+    let consumed = controller
+        .current_event()
+        .is_some_and(|event| im.upcast_ref::<gtk4::IMContext>().filter_keypress(&event));
+    if !consumed
+        && pressed
+        && !mods.ctrl
+        && let Some(ch) = key.to_unicode()
+        && !ch.is_control()
+    {
         events.borrow_mut().push(egui::Event::Text(ch.to_string()));
     }
     wake();
@@ -517,13 +514,15 @@ fn pointer_button(
     let Some(button) = pointer_button_id(gesture.current_button()) else {
         return;
     };
+    let mods = mods_from(gesture.current_event_state());
+    modifiers.set(mods);
     let mut queue = events.borrow_mut();
     queue.push(egui::Event::PointerMoved(egui::pos2(x as f32, y as f32)));
     queue.push(egui::Event::PointerButton {
         pos: egui::pos2(x as f32, y as f32),
         button,
         pressed,
-        modifiers: modifiers.get(),
+        modifiers: mods,
     });
     drop(queue);
     wake();
@@ -551,12 +550,14 @@ fn mods_from(state: gtk4::gdk::ModifierType) -> egui::Modifiers {
     }
 }
 
-fn egui_key(name: &str) -> Option<egui::Key> {
+pub(crate) fn egui_key(name: &str) -> Option<egui::Key> {
     let name = match name {
         "BackSpace" => "Backspace",
         "Page_Up" => "PageUp",
         "Page_Down" => "PageDown",
         "ISO_Left_Tab" => "Tab",
+        "slash" => "/",
+        "question" => "?",
         "space" => "Space",
         "KP_Enter" => "Enter",
         other => other,
@@ -579,7 +580,11 @@ fn paste(widget: gtk4::Widget, events: Rc<RefCell<Vec<egui::Event>>>, wake: Rc<d
         });
 }
 
-fn apply_output(area: &gtk4::GLArea, cursor: &mut Option<egui::CursorIcon>, output: egui::PlatformOutput) {
+fn apply_output(
+    area: &gtk4::GLArea,
+    cursor: &mut Option<egui::CursorIcon>,
+    output: egui::PlatformOutput,
+) {
     let egui::PlatformOutput {
         commands,
         cursor_icon,
