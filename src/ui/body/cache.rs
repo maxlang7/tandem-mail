@@ -24,6 +24,7 @@ pub(in crate::ui) struct ReaderContent {
 
 struct Entry {
     state: State,
+    started: Instant,
     last_opened: Instant,
     speculative: bool,
 }
@@ -168,11 +169,19 @@ impl ReaderContent {
                 .unwrap_or_else(|| (vec![], plain.to_owned()));
             Entry {
                 state: State::Ready(Box::new(reader_message(store, key, raw, &plain))),
+                started: Instant::now(),
                 last_opened: Instant::now(),
                 speculative: false,
             }
         });
         self.get_mut(key)
+    }
+
+    pub(super) fn preparing(&self, key: &MessageKey) -> bool {
+        self.messages.get(key).is_some_and(|entry| {
+            matches!(entry.state, State::Loading(_))
+                && entry.started.elapsed() < Duration::from_millis(300)
+        })
     }
 
     pub(super) fn get_mut(&mut self, key: &MessageKey) -> Option<&mut ReaderMessage> {
@@ -217,6 +226,7 @@ impl ReaderContent {
             key.clone(),
             Entry {
                 state: State::Loading(recv),
+                started: Instant::now(),
                 last_opened: Instant::now(),
                 speculative,
             },
@@ -252,11 +262,7 @@ impl Entry {
                 _ => None,
             })
             .sum();
-        let html = reader
-            .html
-            .document
-            .as_ref()
-            .map_or(0, |doc| doc.html.len());
+        let html = reader.html.document.as_ref().map_or(0, |doc| doc.bytes());
         let attachments: usize = reader
             .attachments
             .iter()
@@ -268,21 +274,17 @@ impl Entry {
 
 fn reader_message(store: &Store, key: &MessageKey, raw: Vec<u8>, plain: &str) -> ReaderMessage {
     let body = message_body::from_mime(&raw, plain);
-    let view = if body.layout.is_some() {
+    let view = if body.html {
         store.body_view(&key.0, &key.1).unwrap_or_default()
     } else {
         BodyView::Auto
     };
     let attachments = attached_images(&raw);
-    let document = body
-        .layout
-        .is_some()
-        .then(|| cached_document(store, &raw))
-        .flatten();
+    let document = body.html.then(|| cached_document(store, &raw)).flatten();
     ReaderMessage {
         attachments,
         attachment_images: HashMap::new(),
-        raw: body.layout.is_some().then(|| Arc::from(raw)),
+        raw: body.html.then(|| Arc::from(raw)),
         body,
         view,
         images: HashMap::new(),
@@ -336,7 +338,18 @@ async fn prepare_reader(
     }
     if reader.uses_original_html() {
         if let (Some(raw), Some(document)) = (&reader.raw, &reader.html.document)
-            && fetch_html_images(&path, document, Duration::from_millis(1200), WARM_IMAGES).await
+            && fetch_html_images(
+                &path,
+                document,
+                document
+                    .wanted_images()
+                    .into_iter()
+                    .take(WARM_IMAGES)
+                    .collect(),
+                Duration::from_millis(1200),
+                || {},
+            )
+            .await
         {
             let store = Store::open_read_only(&path)?;
             reader.html.document = cached_document(&store, raw).map(Arc::new);
@@ -442,6 +455,7 @@ mod tests {
             key.clone(),
             Entry {
                 state: State::Loading(recv),
+                started: Instant::now(),
                 last_opened: Instant::now(),
                 speculative: true,
             },

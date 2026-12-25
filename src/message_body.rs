@@ -10,15 +10,10 @@ use reqwest::Url;
 pub const IMAGE_LIMIT: usize = 12 * 1024 * 1024;
 const HTML_LIMIT: usize = 2 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HtmlLayout {
-    Simple,
-    Designed,
-}
-
 pub struct Body {
     pub blocks: Vec<Block>,
-    pub layout: Option<HtmlLayout>,
+    /// The message has an HTML part for the web reader.
+    pub html: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -89,7 +84,7 @@ pub fn from_mime(raw: &[u8], plain: &str) -> Body {
     };
     let mut body = Body {
         blocks: Vec::new(),
-        layout: None,
+        html: false,
     };
     let embedded = |id: &str| {
         let part = mail
@@ -101,13 +96,7 @@ pub fn from_mime(raw: &[u8], plain: &str) -> Body {
     };
     for html in mail.html_bodies().filter_map(html_part) {
         let dom: RcDom = parse_document(RcDom::default(), Default::default()).one(html);
-        body.layout.get_or_insert_with(|| {
-            if has_designed_layout(&dom.document, 0) {
-                HtmlLayout::Designed
-            } else {
-                HtmlLayout::Simple
-            }
-        });
+        body.html = true;
         body.blocks.extend(blocks_from_html(&dom, &embedded));
     }
     if body.blocks.is_empty() {
@@ -123,85 +112,12 @@ pub(crate) fn html_part<'a>(part: &'a MessagePart<'_>) -> Option<&'a str> {
     }
 }
 
-fn has_designed_layout(node: &Handle, depth: usize) -> bool {
-    if depth >= 128 {
-        return false;
-    }
-    if let NodeData::Element { name, attrs, .. } = &node.data {
-        let tag = name.local.as_ref();
-        if name.ns.as_ref() != "http://www.w3.org/1999/xhtml"
-            || matches!(
-                tag,
-                "head" | "style" | "script" | "template" | "noscript" | "blockquote"
-            )
-        {
-            return false;
-        }
-        let attrs = attrs.borrow();
-        let attr = |key| {
-            attrs
-                .iter()
-                .find(|a| a.name.local.as_ref() == key)
-                .map(|a| a.value.as_ref())
-        };
-        let css = attr("style").unwrap_or_default();
-        let style = |key| css_value(css, key);
-        let is = |key, value| style(key).is_some_and(|actual| actual.eq_ignore_ascii_case(value));
-        if attr("hidden").is_some()
-            || attr("aria-hidden") == Some("true")
-            || is("display", "none")
-            || is("visibility", "hidden")
-        {
-            return false;
-        }
-        let wide = [style("width"), style("max-width"), attr("width")]
-            .into_iter()
-            .flatten()
-            .filter_map(pixels)
-            .any(|width| width >= 320.);
-        let background = [
-            style("background-color"),
-            style("background"),
-            attr("bgcolor"),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|value| {
-            !matches!(
-                value.to_ascii_lowercase().as_str(),
-                "" | "none" | "transparent" | "inherit" | "initial" | "white" | "#fff" | "#ffffff"
-            )
-        });
-        let padded = style("padding").is_some() || style("padding-inline").is_some();
-        let centered = is("text-align", "center")
-            || attr("align").is_some_and(|align| align.eq_ignore_ascii_case("center"));
-        if (tag == "table" && (wide || centered) && (background || wide && (centered || padded)))
-            || (tag == "a"
-                && background
-                && (padded || is("display", "inline-block"))
-                && attr("href").and_then(web_url).is_some())
-            || (matches!(tag, "div" | "section" | "header" | "footer")
-                && background
-                && padded
-                && (wide || tag == "header" || attr("role") == Some("banner")))
-            || (tag == "img" && wide && centered && attr("src").is_some())
-            || (is("display", "grid") && style("grid-template-columns").is_some())
-        {
-            return true;
-        }
-    }
-    node.children
-        .borrow()
-        .iter()
-        .any(|child| has_designed_layout(child, depth + 1))
-}
-
 pub fn from_plain(plain: &str) -> Body {
     let plain = plain.replace("\r\n", "\n");
     let mut runs = Vec::new();
     add_links(&mut runs, &plain, &TextStyle::default());
     Body {
-        layout: None,
+        html: false,
         blocks: vec![Block::Text {
             indent: 0,
             marker: None,
@@ -792,42 +708,9 @@ mod tests {
     }
 
     #[test]
-    fn auto_layout_keeps_simple_mail_and_signatures_in_the_native_reader() {
-        let body = read_html(
-            r#"
-            <body style="font-family:Arial;background:white">
-                <div>Please <strong>check</strong> this:</div>
-                <div><a href="https://example.org/wishlist">Wish list</a></div>
-                <table width="600" style="width:600px"><tr><td>Kind regards</td></tr></table>
-                <img src="https://example.org/pixel.png" width="1" height="1">
-                <blockquote><table align="center" width="600"><tr><td>Earlier email</td></tr></table></blockquote>
-                <div style="display:none"><table align="center" width="600"><tr><td>Hidden</td></tr></table></div>
-            </body>
-        "#,
-        );
-        assert_eq!(body.layout, Some(HtmlLayout::Simple));
-        let Block::Text { runs, .. } = &body.blocks[1] else {
-            panic!("expected the link")
-        };
-        assert_eq!(
-            runs[0].style.link.as_ref().unwrap().as_str(),
-            "https://example.org/wishlist"
-        );
-        assert_eq!(
-            from_mime(b"Content-Type: text/plain\r\n\r\nHello", "Hello").layout,
-            None
-        );
-    }
-
-    #[test]
-    fn auto_layout_preserves_wide_cards_and_styled_buttons() {
-        for html in [
-            r#"<table align="center" style="max-width:600px;width:100%;background-color:#f2f2f2"><tr><td>Ed post</td></tr></table>"#,
-            r#"<a style="display:inline-block;background-color:#0070ff;padding:6px 14px" href="https://example.org/post">Open</a>"#,
-            r#"<header style="background:#50288c;padding:12px;text-align:center">Newsletter</header>"#,
-        ] {
-            assert_eq!(read_html(html).layout, Some(HtmlLayout::Designed), "{html}");
-        }
+    fn html_messages_are_distinguished_from_plain_ones() {
+        assert!(read_html("<div>Kind regards</div>").html);
+        assert!(!from_mime(b"Content-Type: text/plain\r\n\r\nHello", "Hello").html);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::Cursor,
     ops::Range,
     path::{Path, PathBuf},
@@ -21,7 +21,7 @@ use tokio::sync::{Semaphore, oneshot};
 use super::{MailApp, Theme};
 use crate::{
     html_mail,
-    message_body::{self, Block, Body, HtmlLayout, ImageSource, Run, TableCell},
+    message_body::{self, Block, Body, ImageSource, Run, TableCell},
     model::{Message, ThreadKey},
     remote_image,
     store::{BodyView, Store},
@@ -43,8 +43,9 @@ struct ReaderMessage {
 impl ReaderMessage {
     fn uses_original_html(&self) -> bool {
         match self.view {
-            BodyView::Auto => self.body.layout == Some(HtmlLayout::Designed),
-            BodyView::Original => self.body.layout.is_some(),
+            // One renderer for every HTML message. Guessing which ones the
+            // native text view could handle made similar mail look different.
+            BodyView::Auto | BodyView::Original => self.body.html,
             BodyView::Selectable => false,
         }
     }
@@ -53,9 +54,9 @@ impl ReaderMessage {
 #[derive(Default)]
 struct HtmlReader {
     document: Option<Arc<html_mail::Document>>,
-    pending: Option<oneshot::Receiver<Result<html_mail::Document, String>>>,
+    pending: Option<oneshot::Receiver<()>>,
+    failed_images: HashSet<usize>,
     stopped: bool,
-    attempted_images: bool,
     original_colors: bool,
 }
 
@@ -65,70 +66,74 @@ impl HtmlReader {
         ctx: &egui::Context,
         runtime: &tokio::runtime::Runtime,
         path: &Path,
-        raw: &Arc<[u8]>,
-        retry: bool,
     ) {
+        let Some(document) = &self.document else {
+            return;
+        };
         if let Some(pending) = &mut self.pending {
-            match pending.try_recv() {
-                Ok(Ok(document)) => self.document = Some(Arc::new(document)),
-                Ok(Err(error)) => eprintln!("HTML images: {error}"),
-                Err(oneshot::error::TryRecvError::Closed) => {}
-                Err(oneshot::error::TryRecvError::Empty) => return,
+            if matches!(pending.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                return;
             }
             self.pending = None;
+            // Successful downloads are no longer on the document's list.
+            let wanted: HashSet<_> = document
+                .wanted_images()
+                .into_iter()
+                .map(|(index, _)| index)
+                .collect();
+            self.failed_images.retain(|index| wanted.contains(index));
         }
-        if self
-            .document
-            .as_ref()
-            .is_none_or(|document| document.missing.is_empty())
-            || (self.attempted_images && !retry)
-        {
+        let images: Vec<_> = document
+            .wanted_images()
+            .into_iter()
+            .filter(|(index, _)| !self.failed_images.contains(index))
+            .collect();
+        if images.is_empty() {
             return;
         }
-        self.attempted_images = true;
+        // Count each one as failed until it arrives.
+        self.failed_images
+            .extend(images.iter().map(|(index, _)| *index));
         let (mut send, recv) = oneshot::channel();
-        let (ctx, path, raw) = (ctx.clone(), path.to_owned(), raw.clone());
+        let (ctx, path, document) = (ctx.clone(), path.to_owned(), document.clone());
         self.pending = Some(recv);
         runtime.spawn(async move {
-            let result = tokio::select! {
+            tokio::select! {
                 _ = send.closed() => return,
-                result = load_html_images(path, raw) => result,
-            };
-            let _ = send.send(result.map_err(|error| format!("{error:#}")));
+                _ = fetch_html_images(&path, &document, images, Duration::from_secs(20), || ctx.request_repaint()) => {}
+            }
+            let _ = send.send(());
             ctx.request_repaint();
         });
     }
-}
 
-async fn load_html_images(cache: PathBuf, raw: Arc<[u8]>) -> Result<html_mail::Document> {
-    let store = Store::open_read_only(&cache)?;
-    let document = cached_document(&store, &raw).context("Missing HTML body")?;
-    if fetch_html_images(&cache, &document, Duration::from_secs(10), usize::MAX).await {
-        return cached_document(&store, &raw).context("Missing HTML body");
+    fn missing_images(&self) -> bool {
+        self.pending.is_none() && !self.failed_images.is_empty()
     }
-    Ok(document)
 }
 
 async fn fetch_html_images(
     cache: &Path,
     document: &html_mail::Document,
+    images: Vec<(usize, Url)>,
     budget: Duration,
-    max_images: usize,
+    arrived: impl Fn(),
 ) -> bool {
-    let mut downloads = stream::iter(
-        document
-            .missing
-            .iter()
-            .take(max_images)
-            .cloned()
-            .collect::<Vec<_>>(),
-    )
-    .map(|url| async move { remote_image::load(cache, &url).await.is_ok() })
-    .buffer_unordered(4);
+    let mut downloads = stream::iter(images)
+        .map(|(index, url)| async move { (index, remote_image::load(cache, &url).await) })
+        .buffer_unordered(6);
     let deadline = tokio::time::Instant::now() + budget;
     let mut changed = false;
     while let Ok(Some(result)) = tokio::time::timeout_at(deadline, downloads.next()).await {
-        changed |= result;
+        let (index, image) = result;
+        match image {
+            Ok(bytes) => {
+                document.add_image(index, &bytes);
+                changed = true;
+            }
+            Err(_) => document.fail_image(index),
+        }
+        arrived();
     }
     changed
 }
@@ -392,7 +397,14 @@ impl MailApp {
                 .open(ui, &self.runtime, &self.path, &reader_key)
         };
         let Some(cached) = cached else {
-            show_body_preview(ui, &message.body);
+            // Preparing a message takes a few milliseconds. Showing the plain
+            // text first would only flash before the real layout replaces it.
+            if self.reader_content.preparing(&reader_key) {
+                ui.allocate_space(egui::vec2(ui.available_width(), 120.));
+                ui.ctx().request_repaint_after(Duration::from_millis(50));
+            } else {
+                show_body_preview(ui, &message.body);
+            }
             return;
         };
         let theme = self.theme;
@@ -408,22 +420,18 @@ impl MailApp {
                 document,
                 theme,
                 cached.html.original_colors,
+                self.expanded.len() == 1,
             ) {
                 Display::Shown => {
-                    if !self.demo
-                        && let Some(raw) = &cached.raw
-                    {
-                        let retry = cached.html.pending.is_none()
-                            && cached.html.attempted_images
-                            && cached
-                                .html
-                                .document
-                                .as_ref()
-                                .is_some_and(|doc| !doc.missing.is_empty())
-                            && ui.small_button("Retry missing images").clicked();
+                    if !self.demo {
+                        if cached.html.missing_images()
+                            && ui.small_button("Retry missing images").clicked()
+                        {
+                            cached.html.failed_images.clear();
+                        }
                         cached
                             .html
-                            .update_images(ui.ctx(), &self.runtime, &self.path, raw, retry);
+                            .update_images(ui.ctx(), &self.runtime, &self.path);
                     }
                     return;
                 }
@@ -563,7 +571,7 @@ impl MailApp {
         else {
             return;
         };
-        if reader.body.layout.is_none() {
+        if !reader.body.html {
             return;
         }
         if reader.uses_original_html() && !reader.html.stopped {
@@ -595,7 +603,7 @@ impl MailApp {
                 reader.view = view;
                 reader.html.stopped = false;
                 if view == BodyView::Selectable && reader.html.pending.take().is_some() {
-                    reader.html.attempted_images = false;
+                    reader.html.failed_images.clear();
                 }
                 ui.close();
             }

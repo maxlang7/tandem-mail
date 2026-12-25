@@ -25,6 +25,7 @@ pub async fn render_cached(
             html: String::new(),
             animated: document.animated.clone(),
             missing: document.missing.clone(),
+            ..Document::new()
         };
         if let Ok(mut page) = snapshot.decode(for_decode).await {
             page.snapshot = None;

@@ -13,8 +13,8 @@ use reqwest::Url;
 use webkit6::prelude::*;
 use webkit6::{
     ContextMenuAction, LoadEvent, NavigationPolicyDecision, NavigationType, NetworkSession,
-    PolicyDecisionType, UserContentInjectedFrames, UserScript, UserScriptInjectionTime,
-    UserStyleLevel, UserStyleSheet, WebView,
+    PolicyDecisionType, SnapshotOptions, SnapshotRegion, UserContentInjectedFrames, UserScript,
+    UserScriptInjectionTime, UserStyleLevel, UserStyleSheet, WebView,
 };
 
 use crate::{html_mail::Document, message_body::web_url, ui::Theme};
@@ -24,6 +24,9 @@ fn bridge_id() -> Id {
     Id::new("web-reader")
 }
 const WORLD: &str = "tandem-reader";
+const PAGE_SCRIPT: &str = include_str!("web_reader/page.js");
+// Most pages are ready sooner, so a spinner would only flicker.
+const SPINNER_DELAY: Duration = Duration::from_millis(300);
 
 // The Wayland subsurface delivers the wheel to the page, not to GTK. The
 // listener has to live in the page's own world so preventDefault runs.
@@ -86,6 +89,7 @@ fn scroll_script(scroll_top: f32) -> String {
 #[derive(Clone, Copy)]
 enum Layout {
     Loading,
+    Slow,
     Ready(f32),
     Failed,
 }
@@ -93,6 +97,8 @@ enum Layout {
 #[derive(Default, Clone)]
 struct FrameState {
     layouts: HashMap<MessageKey, Layout>,
+    heights: Arc<HashMap<MessageKey, f32>>,
+    stills: HashMap<MessageKey, Still>,
     bodies: Vec<Body>,
     scroll: Option<ScrollArea>,
 }
@@ -105,6 +111,15 @@ struct Body {
     original_colors: bool,
     rect: Rect,
     clip: Rect,
+}
+
+// Menus are drawn below the live page, so it has to hide while one is open.
+// This picture of the page takes its place.
+#[derive(Clone)]
+struct Still {
+    texture: egui::TextureHandle,
+    offset: egui::Vec2,
+    size: egui::Vec2,
 }
 
 #[derive(Clone, Copy)]
@@ -121,21 +136,32 @@ pub enum Display {
     Unavailable,
 }
 
+/// `alone` reserves the rest of the pane while loading, so the controls below
+/// a single open message do not jump.
 pub fn display(
     ui: &mut Ui,
     id: &MessageKey,
     document: Arc<Document>,
     theme: Theme,
     original_colors: bool,
+    alone: bool,
 ) -> Display {
-    let Some(layout) = ui.ctx().data(|data| {
-        data.get_temp::<FrameState>(bridge_id())
-            .map(|frame| frame.layouts.get(id).copied().unwrap_or(Layout::Loading))
+    let Some((layout, known, still)) = ui.ctx().data(|data| {
+        data.get_temp::<FrameState>(bridge_id()).map(|frame| {
+            (
+                frame.layouts.get(id).copied().unwrap_or(Layout::Loading),
+                frame.heights.get(id).copied(),
+                frame.stills.get(id).cloned(),
+            )
+        })
     }) else {
         return Display::Unavailable;
     };
     let height = match layout {
-        Layout::Loading => 120.,
+        Layout::Loading | Layout::Slow => known.unwrap_or_else(|| {
+            let rest = ui.clip_rect().bottom() - ui.cursor().top();
+            if alone { rest.max(120.) } else { 120. }
+        }),
         Layout::Ready(height) => height,
         Layout::Failed => return Display::Failed,
     };
@@ -143,10 +169,16 @@ pub fn display(
         egui::vec2(ui.available_width(), height),
         egui::Sense::hover(),
     );
-    if matches!(layout, Layout::Loading) && ui.is_rect_visible(rect) {
-        egui::Spinner::new().paint_at(
-            ui,
-            Rect::from_center_size(rect.center(), egui::vec2(20., 20.)),
+    if matches!(layout, Layout::Slow) && ui.is_rect_visible(rect) {
+        let center = egui::pos2(rect.center().x, rect.top() + 60.);
+        egui::Spinner::new().paint_at(ui, Rect::from_center_size(center, egui::vec2(20., 20.)));
+    }
+    if let Some(still) = still {
+        ui.painter().image(
+            still.texture.id(),
+            Rect::from_min_size(rect.min + still.offset, still.size),
+            Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+            Color32::WHITE,
         );
     }
     ui.ctx().data_mut(|data| {
@@ -189,6 +221,11 @@ pub struct Reader {
     focus_egui: Rc<dyn Fn()>,
     scroll_area: Option<ScrollArea>,
     reapply_scroll: bool,
+    heights: Arc<HashMap<MessageKey, f32>>,
+    covered: bool,
+    // None means the picture failed and the page can only hide.
+    stills: Rc<RefCell<HashMap<MessageKey, Option<Still>>>>,
+    warmed: bool,
 }
 
 #[derive(Default)]
@@ -211,6 +248,10 @@ impl Reader {
             focus_egui,
             scroll_area: None,
             reapply_scroll: false,
+            heights: Arc::default(),
+            covered: false,
+            stills: Rc::default(),
+            warmed: false,
         }
     }
 
@@ -228,14 +269,32 @@ impl Reader {
         let layouts = self
             .views
             .iter()
-            .map(|(id, page)| (id.clone(), page.layout.get()))
+            .map(|(id, page)| (id.clone(), page.progress()))
             .chain(self.failed.drain(..).map(|id| (id, Layout::Failed)))
+            .collect();
+        // The previous frame dropped its copy, so this does not clone the map.
+        let heights = Arc::make_mut(&mut self.heights);
+        if heights.len() > 512 {
+            heights.clear();
+        }
+        for (id, page) in &self.views {
+            if let Layout::Ready(height) = page.layout.get() {
+                heights.insert(id.clone(), height);
+            }
+        }
+        let stills = self
+            .stills
+            .borrow()
+            .iter()
+            .filter_map(|(id, still)| Some((id.clone(), still.clone()?)))
             .collect();
         ctx.data_mut(|data| {
             data.insert_temp(
                 bridge_id(),
                 FrameState {
                     layouts,
+                    heights: self.heights.clone(),
+                    stills,
                     ..Default::default()
                 },
             )
@@ -262,61 +321,115 @@ impl Reader {
         self.scroll_area = frame.scroll;
         let reapply = self.reapply_scroll;
         self.reapply_scroll = false;
+        let newly_covered = covered && !self.covered;
+        self.covered = covered;
         // Keep one WebKit view warm across thread changes. A thread can still
         // have several independently expanded messages.
         self.views
             .extract_if(|id, _| !frame.bodies.iter().any(|body| &body.id == id))
             .for_each(|(_, mut page)| {
-                if self.spare.is_none() && matches!(page.layout.get(), Layout::Ready(_)) {
+                if self.spare.is_none() && !matches!(page.layout.get(), Layout::Failed) {
                     page.hide();
                     self.spare = Some(page);
                 }
             });
+        if newly_covered || frame.bodies.is_empty() {
+            self.stills.borrow_mut().clear();
+        }
+        if !self.warmed && frame.bodies.is_empty() {
+            self.warmed = true;
+            // Most mail is HTML, so start WebKit before the first message opens.
+            if let Ok(page) = self.new_page(ctx) {
+                page.view.load_html("", None);
+                self.spare = Some(page);
+            }
+        }
         for body in frame.bodies {
             let mut visible = body.rect.intersect(body.clip);
             if let Some(area) = frame.scroll {
                 visible = visible.intersect(area.clip);
             }
-            if covered || !visible.is_positive() {
+            if !visible.is_positive() {
                 if let Some(page) = self.views.get_mut(&body.id) {
                     page.hide();
                 }
                 continue;
             }
-            let page = match self.views.entry(body.id.clone()) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let session = self
-                        .session
-                        .get_or_insert_with(NetworkSession::new_ephemeral);
-                    let page = match self.spare.take() {
-                        Some(mut page) => {
-                            page.reset();
-                            Ok(page)
-                        }
-                        None => Page::new(
-                            &self.overlay,
-                            session,
-                            &self.input,
-                            &self.wake,
-                            &self.focus_egui,
-                            ctx,
-                        ),
-                    };
-                    match page {
-                        Ok(page) => entry.insert(page),
-                        Err(error) => {
-                            eprintln!("HTML reader: {error:#}");
-                            self.failed.push(body.id);
-                            ctx.request_repaint();
-                            continue;
-                        }
+            if covered {
+                if let Some(page) = self.views.get_mut(&body.id)
+                    && page.visible
+                {
+                    if newly_covered {
+                        page.capture(&body, visible, &self.stills, ctx);
+                    } else if self.stills.borrow().contains_key(&body.id) {
+                        page.hide();
                     }
                 }
-            };
-            page.show(&body, visible, reapply);
+                continue;
+            }
+            if !self.views.contains_key(&body.id) {
+                let page = match self.spare.take() {
+                    Some(mut page) => {
+                        page.reset();
+                        Ok(page)
+                    }
+                    None => self.new_page(ctx),
+                };
+                match page {
+                    Ok(page) => {
+                        self.views.insert(body.id.clone(), page);
+                    }
+                    Err(error) => {
+                        eprintln!("HTML reader: {error:#}");
+                        self.failed.push(body.id);
+                        ctx.request_repaint();
+                        continue;
+                    }
+                }
+            }
+            if let Some(page) = self.views.get_mut(&body.id) {
+                page.show(&body, visible, reapply, ctx);
+            }
         }
     }
+
+    fn new_page(&mut self, ctx: &Context) -> Result<Page> {
+        // Related views share one web process. Mail cannot run scripts, so a
+        // long thread does not need a process for every message.
+        let related = self
+            .views
+            .values()
+            .chain(&self.spare)
+            .map(|page| page.view.clone())
+            .next();
+        let view = match related {
+            Some(view) => WebView::builder().related_view(&view).build(),
+            None => {
+                let session = self
+                    .session
+                    .get_or_insert_with(NetworkSession::new_ephemeral);
+                WebView::builder().network_session(session).build()
+            }
+        };
+        Page::new(
+            &self.overlay,
+            view,
+            &self.input,
+            &self.wake,
+            &self.focus_egui,
+            ctx,
+        )
+    }
+}
+
+// What the page callbacks report back to the reader.
+#[derive(Default)]
+struct Signals {
+    generation: Cell<u32>,
+    scroll_top: Cell<f32>,
+    options: RefCell<String>,
+    wanted_images: RefCell<Vec<usize>>,
+    crashes: Cell<u32>,
 }
 
 // Clips the web view to the egui scroll area. Hidden widgets skip layout, so a
@@ -325,12 +438,13 @@ struct Page {
     clip: gtk4::Fixed,
     view: WebView,
     layout: Rc<Cell<Layout>>,
-    generation: Rc<Cell<u32>>,
-    scroll_top: Rc<Cell<f32>>,
+    signals: Rc<Signals>,
     wake: Rc<dyn Fn()>,
     loading_since: Option<Instant>,
     document: Option<Arc<Document>>,
     colors: Option<(bool, bool)>,
+    images: usize,
+    crashes: u32,
     bounds: Option<[i32; 4]>,
     visible: bool,
 }
@@ -338,13 +452,12 @@ struct Page {
 impl Page {
     fn new(
         overlay: &gtk4::Overlay,
-        session: &NetworkSession,
+        view: WebView,
         input: &Rc<Input>,
         wake: &Rc<dyn Fn()>,
         focus_egui: &Rc<dyn Fn()>,
         ctx: &Context,
     ) -> Result<Self> {
-        let view = WebView::builder().network_session(session).build();
         view.set_focusable(true);
         view.set_focus_on_click(true);
         let settings = WebViewExt::settings(&view).context("WebKit settings unavailable")?;
@@ -360,9 +473,8 @@ impl Page {
         let clip = gtk4::Fixed::new();
         connect_input(&view, &clip, input, wake, focus_egui)?;
         let layout = Rc::new(Cell::new(Layout::Loading));
-        let generation = Rc::new(Cell::new(0));
-        let scroll_top = Rc::new(Cell::new(0.));
-        connect_layout(&view, &layout, &generation, &scroll_top, ctx)?;
+        let signals = Rc::new(Signals::default());
+        connect_layout(&view, &layout, &signals, ctx)?;
         clip.set_overflow(gtk4::Overflow::Hidden);
         clip.set_halign(gtk4::Align::Start);
         clip.set_valign(gtk4::Align::Start);
@@ -374,18 +486,32 @@ impl Page {
             clip,
             view,
             layout,
-            generation,
-            scroll_top,
+            signals,
             wake: wake.clone(),
             loading_since: None,
             document: None,
             colors: None,
+            images: 0,
+            crashes: 0,
             bounds: None,
             visible: false,
         })
     }
 
-    fn show(&mut self, body: &Body, visible: Rect, reapply: bool) {
+    fn progress(&self) -> Layout {
+        match self.layout.get() {
+            Layout::Loading
+                if self
+                    .loading_since
+                    .is_some_and(|since| since.elapsed() >= SPINNER_DELAY) =>
+            {
+                Layout::Slow
+            }
+            layout => layout,
+        }
+    }
+
+    fn show(&mut self, body: &Body, visible: Rect, reapply: bool, ctx: &Context) {
         let edges = |rect: Rect| {
             [rect.left(), rect.top(), rect.right(), rect.bottom()].map(|point| point.round() as i32)
         };
@@ -416,30 +542,21 @@ impl Page {
             }
             self.bounds = Some(clip);
         }
-        if self.colors != Some((body.theme.dark, body.original_colors)) {
-            apply_colors(&self.view, body.theme, body.original_colors);
-            self.colors = Some((body.theme.dark, body.original_colors));
-        }
-        let scroll_changed = self.scroll_top.replace(scroll_top) != scroll_top;
-        if self
-            .document
-            .as_ref()
-            .is_none_or(|document| !Arc::ptr_eq(document, &body.document))
+        let scroll_changed = self.signals.scroll_top.replace(scroll_top) != scroll_top;
+        let colors = Some((body.theme.dark, body.original_colors));
+        let crashed = std::mem::replace(&mut self.crashes, self.signals.crashes.get())
+            != self.signals.crashes.get();
+        if crashed
+            || self.colors != colors
+            || self
+                .document
+                .as_ref()
+                .is_none_or(|document| !Arc::ptr_eq(document, &body.document))
         {
-            self.generation.set(self.generation.get().wrapping_add(1));
-            let html = body.document.html.replacen(
-                "<!doctype html>",
-                &format!(
-                    r#"<!doctype html><meta name="tandem-layout" content="{}">"#,
-                    self.generation.get()
-                ),
-                1,
-            );
-            self.view.load_html(&html, None);
-            self.document = Some(body.document.clone());
-            self.loading_since = Some(Instant::now());
+            self.colors = colors;
+            self.load(body);
         } else if (scroll_changed || bounds_changed || reapply) && !self.view.is_loading() {
-            self.apply_scroll();
+            self.run(&scroll_script(scroll_top));
         }
         if matches!(self.layout.get(), Layout::Loading)
             && self
@@ -449,6 +566,32 @@ impl Page {
             self.layout.set(Layout::Failed);
         }
         let ready = matches!(self.layout.get(), Layout::Ready(_));
+        if !ready {
+            // Ask on every frame. An earlier timer replaces a single request,
+            // and a slow page would then stay blank without a spinner.
+            ctx.request_repaint_after(SPINNER_DELAY + Duration::from_millis(20));
+        } else if !self.visible {
+            // Draw once more after the reveal in case WebKit's frame was late.
+            self.view.queue_draw();
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if ready {
+            let wanted = self.signals.wanted_images.take();
+            if !wanted.is_empty() {
+                wanted
+                    .into_iter()
+                    .for_each(|index| body.document.want_image(index));
+                ctx.request_repaint();
+            }
+            let images = body.document.images_after(self.images);
+            if !images.is_empty() {
+                self.images += images.len();
+                let images: Vec<_> = images.iter().map(|(i, uri)| (*i, uri.as_ref())).collect();
+                if let Ok(images) = serde_json::to_string(&images) {
+                    self.run(&format!("globalThis.tandemAddImages?.({images});"));
+                }
+            }
+        }
         // Keep the widget allocated while it measures. Fully transparent surfaces
         // are cheap for the compositor, and a hidden widget would report no height.
         self.clip.set_visible(true);
@@ -457,19 +600,85 @@ impl Page {
         self.visible = ready;
     }
 
+    fn load(&mut self, body: &Body) {
+        let generation = self.signals.generation.get().wrapping_add(1);
+        self.signals.generation.set(generation);
+        self.signals.wanted_images.take();
+        self.images = 0;
+        apply_colors(&self.view, body);
+        let rgb = |color: Color32| [color.r(), color.g(), color.b()];
+        let theme = body.theme;
+        *self.signals.options.borrow_mut() = serde_json::json!({
+            "generation": generation.to_string(),
+            "original": body.original_colors,
+            "dark": theme.dark,
+            "colors": {
+                "surface": rgb(theme.surface),
+                "ink": rgb(theme.ink),
+                "muted": rgb(theme.muted),
+                "accent": rgb(theme.accent),
+                "line": rgb(theme.line),
+            },
+        })
+        .to_string();
+        let html = body.document.html.replacen(
+            "<!doctype html>",
+            &format!(r#"<!doctype html><meta name="tandem-layout" content="{generation}">"#),
+            1,
+        );
+        self.layout.set(Layout::Loading);
+        self.view.load_html(&html, None);
+        self.document = Some(body.document.clone());
+        self.loading_since = Some(Instant::now());
+    }
+
     fn reset(&mut self) {
         self.layout.set(Layout::Loading);
         self.document = None;
-        self.scroll_top.set(0.);
+        self.signals.scroll_top.set(0.);
+        self.signals.crashes.set(0);
+        self.crashes = 0;
     }
 
-    fn apply_scroll(&self) {
+    fn run(&self, script: &str) {
         self.view.evaluate_javascript(
-            &scroll_script(self.scroll_top.get()),
+            script,
             Some(WORLD),
             None,
             gtk4::gio::Cancellable::NONE,
             |_| {},
+        );
+    }
+
+    fn capture(
+        &self,
+        body: &Body,
+        visible: Rect,
+        stills: &Rc<RefCell<HashMap<MessageKey, Option<Still>>>>,
+        ctx: &Context,
+    ) {
+        let (id, stills, ctx) = (body.id.clone(), stills.clone(), ctx.clone());
+        let (offset, size) = (visible.min - body.rect.min, visible.size());
+        self.view.snapshot(
+            SnapshotRegion::Visible,
+            SnapshotOptions::empty(),
+            gtk4::gio::Cancellable::NONE,
+            move |result| {
+                let still = result.ok().and_then(|picture| {
+                    let image = color_image(&picture)?;
+                    Some(Still {
+                        texture: ctx.load_texture(
+                            "web-reader-still",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ),
+                        offset,
+                        size,
+                    })
+                });
+                stills.borrow_mut().insert(id, still);
+                ctx.request_repaint();
+            },
         );
     }
 
@@ -479,6 +688,29 @@ impl Page {
         }
         self.visible = false;
     }
+}
+
+fn color_image(picture: &gdk::Texture) -> Option<egui::ColorImage> {
+    let (width, height) = (
+        usize::try_from(picture.width()).ok()?,
+        usize::try_from(picture.height()).ok()?,
+    );
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut bytes = vec![0; width * height * 4];
+    picture.download(&mut bytes, width * 4);
+    // GDK returns premultiplied ARGB words in native byte order.
+    let pixels = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| {
+            let [a, r, g, b] = u32::from_ne_bytes(*word).to_be_bytes();
+            Color32::from_rgba_premultiplied(r, g, b, a)
+        })
+        .collect();
+    Some(egui::ColorImage::new([width, height], pixels))
 }
 
 impl Drop for Page {
@@ -639,72 +871,66 @@ fn connect_input(
 fn connect_layout(
     view: &WebView,
     layout: &Rc<Cell<Layout>>,
-    generation: &Rc<Cell<u32>>,
-    scroll_top: &Rc<Cell<f32>>,
+    signals: &Rc<Signals>,
     ctx: &Context,
 ) -> Result<()> {
     let manager = view
         .user_content_manager()
         .context("WebKit content manager unavailable")?;
-    let layout_changed = layout.clone();
-    let repaint = ctx.clone();
-    let document_generation = generation.clone();
+    let (page, page_layout, repaint) = (signals.clone(), layout.clone(), ctx.clone());
     manager.connect_script_message_received(Some("height"), move |_, value| {
         if let Some((generation, height)) = value.to_str().split_once(':')
-            && generation.parse::<u32>() == Ok(document_generation.get())
+            && generation.parse::<u32>() == Ok(page.generation.get())
             && let Ok(height) = height.parse::<f32>()
             && height.is_finite()
             && height > 0.
         {
             let height = height.clamp(16., 1_000_000.);
-            if !matches!(layout_changed.get(), Layout::Ready(old) if old == height) {
-                layout_changed.set(Layout::Ready(height));
+            if !matches!(page_layout.get(), Layout::Ready(old) if old == height) {
+                page_layout.set(Layout::Ready(height));
                 repaint.request_repaint();
             }
         }
     });
-    ensure!(
-        manager.register_script_message_handler("height", Some(WORLD)),
-        "Could not set up HTML layout reporting"
-    );
-    let layout_loaded = layout.clone();
-    let repaint = ctx.clone();
-    let document_generation = generation.clone();
-    let scroll_top = scroll_top.clone();
+    let (page, repaint) = (signals.clone(), ctx.clone());
+    manager.connect_script_message_received(Some("images"), move |_, value| {
+        if let Some((generation, images)) = value.to_str().split_once(':')
+            && generation.parse::<u32>() == Ok(page.generation.get())
+        {
+            page.wanted_images.borrow_mut().extend(
+                images
+                    .split(',')
+                    .filter_map(|index| index.parse::<usize>().ok()),
+            );
+            repaint.request_repaint();
+        }
+    });
+    for name in ["height", "images"] {
+        ensure!(
+            manager.register_script_message_handler(name, Some(WORLD)),
+            "Could not set up HTML layout reporting"
+        );
+    }
+    let (page, page_layout, repaint) = (signals.clone(), layout.clone(), ctx.clone());
     view.connect_load_changed(move |view, event| {
-        if event == LoadEvent::Finished {
-            let layout = layout_loaded.clone();
-            let repaint = repaint.clone();
-            let expected_generation = document_generation.get();
-            let generation = document_generation.clone();
+        // The blank page that starts WebKit early has nothing to measure.
+        if event == LoadEvent::Finished && page.generation.get() != 0 {
+            let (page, layout, repaint) = (page.clone(), page_layout.clone(), repaint.clone());
+            let expected_generation = page.generation.get();
+            let script = format!(
+                "document.documentElement.setAttribute('data-tandem-scroll', '{}');\n({PAGE_SCRIPT})({});",
+                page.scroll_top.get(),
+                page.options.borrow(),
+            );
             view.evaluate_javascript(
-                &format!("document.documentElement.setAttribute('data-tandem-scroll', '{top}'); {}", r#"(() => {
-                    const generation = document.querySelector('meta[name="tandem-layout"]')?.content;
-                    if (!generation) return;
-                    const root = () => document.scrollingElement || document.documentElement;
-                    const report = () => {
-                        // Root scrollHeight includes the viewport and would grow
-                        // by the padding on every resize of a short email.
-                        const height = Math.max(
-                            1,
-                            document.body ? document.body.offsetHeight : 0,
-                            document.body ? document.body.scrollHeight : 0,
-                        );
-                        window.webkit.messageHandlers.height.postMessage(generation + ":" + Math.ceil(height + 16));
-                    };
-                    if (document.body) new ResizeObserver(report).observe(document.body);
-                    const reflow = () => {
-                        const top = Number(document.documentElement.getAttribute("data-tandem-scroll")) || 0;
-                        root().scrollTop = top;
-                        window.scrollTo(0, top);
-                        report();
-                    };
-                    window.addEventListener("resize", reflow);
-                    reflow();
-                })();"#, top = scroll_top.get()),
-                Some(WORLD), None, gtk4::gio::Cancellable::NONE,
+                &script,
+                Some(WORLD),
+                None,
+                gtk4::gio::Cancellable::NONE,
                 move |result| {
-                    if let Err(error) = result && generation.get() == expected_generation {
+                    if let Err(error) = result
+                        && page.generation.get() == expected_generation
+                    {
                         eprintln!("HTML reader: {error}");
                         layout.set(Layout::Failed);
                         repaint.request_repaint();
@@ -713,45 +939,44 @@ fn connect_layout(
             );
         }
     });
-    let layout_failed = layout.clone();
-    let repaint = ctx.clone();
+    let (page, page_layout, repaint) = (signals.clone(), layout.clone(), ctx.clone());
     view.connect_web_process_terminated(move |_, reason| {
         eprintln!("HTML reader: WebKit terminated ({reason:?})");
-        layout_failed.set(Layout::Failed);
+        // Views share a process, so one bad message can stop its neighbors.
+        // Reload each of them once before giving up.
+        page.crashes.set(page.crashes.get() + 1);
+        page_layout.set(if page.crashes.get() > 1 {
+            Layout::Failed
+        } else {
+            Layout::Loading
+        });
         repaint.request_repaint();
     });
     Ok(())
 }
 
-fn apply_colors(view: &WebView, theme: Theme, original: bool) {
-    let css_color =
-        |color: Color32| format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b());
-    let mut css = String::from(
-        "html { overflow-y: hidden !important; scrollbar-width: none !important; scroll-behavior: auto !important; }
-         body { display: flow-root !important; }",
-    );
-    if original {
-        css.push_str("html { color-scheme: light !important; }");
+fn apply_colors(view: &WebView, body: &Body) {
+    let background = if body.original_colors {
+        Color32::WHITE
     } else {
-        let scheme = if theme.dark { "dark" } else { "light" };
-        let (background, text, link, border) = (
-            css_color(theme.surface),
-            css_color(theme.ink),
-            css_color(theme.accent),
-            css_color(theme.line),
-        );
-        css.push_str(&format!(
-            "html {{ color-scheme: {scheme} !important; background: {background} !important; }}
-             html * {{
-                 color: {text} !important;
-                 background-color: transparent !important;
-                 border-color: {border} !important;
-                 text-shadow: none !important;
-                 box-shadow: none !important;
-             }}
-             html a, html a * {{ color: {link} !important; }}
-             html :not(img) {{ background-image: none !important; }}"
-        ));
+        body.theme.surface
+    };
+    // A full-height wrapper would otherwise follow the size of the pane.
+    let mut css = format!(
+        "html {{ overflow-y: hidden !important; scrollbar-width: none !important; scroll-behavior: auto !important;
+                 height: auto !important; min-height: 0 !important; color-scheme: light !important;
+                 background: #{:02x}{:02x}{:02x} !important; }}
+         body {{ display: flow-root !important; height: auto !important; min-height: 0 !important; }}
+         * {{ transition: none !important; }}",
+        background.r(),
+        background.g(),
+        background.b()
+    );
+    if body.document.prose {
+        css.push_str("body { max-width: 750px !important; }");
+        if !body.original_colors {
+            css.push_str("body { margin: 0 !important; }");
+        }
     }
     if let Some(manager) = view.user_content_manager() {
         manager.remove_all_style_sheets();
@@ -763,11 +988,6 @@ fn apply_colors(view: &WebView, theme: Theme, original: bool) {
             &[],
         ));
     }
-    let background = if original {
-        Color32::WHITE
-    } else {
-        theme.surface
-    };
     view.set_background_color(&gdk::RGBA::new(
         f32::from(background.r()) / 255.,
         f32::from(background.g()) / 255.,
@@ -788,21 +1008,36 @@ mod tests {
 
     use super::*;
 
+    fn wait_until(mut condition: impl FnMut() -> bool) -> Result<()> {
+        let main = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !condition() {
+            ensure!(Instant::now() < deadline, "WebKit did not finish");
+            if !main.iteration(false) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        Ok(())
+    }
+
+    fn inspect(page: &Page, script: &str) -> Result<serde_json::Value> {
+        let value = Rc::new(RefCell::new(None));
+        let result = value.clone();
+        page.view.evaluate_javascript(
+            &format!("JSON.stringify({script})"),
+            Some(WORLD),
+            None,
+            gtk4::gio::Cancellable::NONE,
+            move |value| *result.borrow_mut() = Some(value),
+        );
+        wait_until(|| value.borrow().is_some())?;
+        Ok(serde_json::from_str(&value.take().unwrap()?.to_str())?)
+    }
+
+    // GTK belongs to one thread, so both checks share a test.
     #[test]
     #[ignore = "requires a Wayland session with WebKitGTK"]
-    fn long_html_message_scrolls() -> Result<()> {
-        fn wait_until(mut condition: impl FnMut() -> bool) -> Result<()> {
-            let main = glib::MainContext::default();
-            let deadline = Instant::now() + Duration::from_secs(8);
-            while !condition() {
-                ensure!(Instant::now() < deadline, "WebKit did not finish");
-                if !main.iteration(false) {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            }
-            Ok(())
-        }
-
+    fn html_messages_scroll_and_adapt() -> Result<()> {
         gdk::set_allowed_backends("wayland");
         gtk4::init()?;
         let window = gtk4::Window::new();
@@ -810,17 +1045,9 @@ mod tests {
         let overlay = gtk4::Overlay::new();
         window.set_child(Some(&overlay));
         window.present();
-        let reader = Reader::new(&overlay, Rc::new(|| {}), Rc::new(|| {}));
+        let mut reader = Reader::new(&overlay, Rc::new(|| {}), Rc::new(|| {}));
         let ctx = Context::default();
-        let session = NetworkSession::new_ephemeral();
-        let mut view = Page::new(
-            &reader.overlay,
-            &session,
-            &reader.input,
-            &reader.wake,
-            &reader.focus_egui,
-            &ctx,
-        )?;
+        let mut view = reader.new_page(&ctx)?;
 
         let raw = format!(
             "Content-Type: text/html\r\n\r\n<body style='margin:0;background:#fff'>{}<p>End of newsletter</p></body>",
@@ -836,7 +1063,7 @@ mod tests {
             rect: clip,
             clip,
         };
-        view.show(&body, clip, false);
+        view.show(&body, clip, false, &ctx);
         wait_until(|| matches!(view.layout.get(), Layout::Ready(_)))?;
         let Layout::Ready(height) = view.layout.get() else {
             unreachable!()
@@ -868,7 +1095,7 @@ mod tests {
         let parked = parked.take().unwrap()?.to_str().parse::<f64>()?;
         assert!(parked < 40., "wheel left the page at {parked}");
         body.rect.min.y = 300. - height;
-        view.show(&body, clip, false);
+        view.show(&body, clip, false, &ctx);
 
         let measured = Rc::new(RefCell::new(None));
         let result = measured.clone();
@@ -892,7 +1119,7 @@ mod tests {
         assert!(viewport > 100. && viewport <= 360., "{result}");
         assert_eq!(result["background"], "rgb(40, 40, 40)");
         body.rect.min.y = 0.;
-        view.show(&body, clip, false);
+        view.show(&body, clip, false, &ctx);
         let restored = Rc::new(RefCell::new(None));
         let result = restored.clone();
         view.view.evaluate_javascript(
@@ -904,6 +1131,71 @@ mod tests {
         );
         wait_until(|| restored.borrow().is_some())?;
         assert_eq!(restored.take().unwrap()?.to_str(), "0");
+
+        let raw = r##"Content-Type: text/html
+
+<body bgcolor="#f4f4f7"><div style="display:none;color:#fff">x</div>
+<table align="center" width="400" bgcolor="#ffffff"><tr><td>
+<p id="text" style="color:#222;transition:color 9s">Text</p><p id="blank" style="color:#fff">Preheader</p>
+<a id="button" href="https://example.org/" style="background:#e4572e;color:#fff">Open</a>
+<img id="spacer" width="400" height="2" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
+<img id="late" src="https://example.org/logo.png" alt="Logo">
+<div id="hero" style="background-image:url(https://example.org/hero.png)">Hero</div>
+</td></tr></table></body>"##;
+        body.id.1 = "designed".into();
+        body.document = Arc::new(crate::html_mail::from_mime(raw.as_bytes(), |_| None).unwrap());
+        view.show(&body, clip, false, &ctx);
+        wait_until(|| matches!(view.layout.get(), Layout::Ready(_)))?;
+        let look = inspect(
+            &view,
+            r#"(() => {
+                const style = (id) => getComputedStyle(document.getElementById(id));
+                return {
+                    page: getComputedStyle(document.body).backgroundColor,
+                    card: getComputedStyle(document.querySelector("table")).backgroundColor,
+                    text: style("text").color, blank: style("blank").color,
+                    button: [style("button").backgroundColor, style("button").color],
+                    spacer: document.getElementById("spacer").offsetHeight,
+                };
+            })()"#,
+        )?;
+        assert_eq!(look["page"], "rgba(0, 0, 0, 0)");
+        assert_eq!(look["card"], "rgb(40, 40, 40)");
+        assert_eq!(look["text"], "rgb(235, 219, 178)");
+        assert_eq!(look["blank"], look["card"], "hidden text became visible");
+        assert_eq!(
+            look["button"],
+            serde_json::json!(["rgb(228, 87, 46)", "rgb(255, 255, 255)"])
+        );
+        assert_eq!(look["spacer"], 2);
+
+        // The page asks for the background it uses. Late images join it in place.
+        wait_until(|| !view.signals.wanted_images.borrow().is_empty())?;
+        view.show(&body, clip, false, &ctx);
+        assert_eq!(body.document.wanted_images().len(), 2);
+        let generation = view.signals.generation.get();
+        let mut logo = std::io::Cursor::new(Vec::new());
+        black_logo().write_to(&mut logo, image::ImageFormat::Png)?;
+        for (index, _) in body.document.wanted_images() {
+            body.document.add_image(index, logo.get_ref());
+        }
+        view.show(&body, clip, false, &ctx);
+        let late = r#"[document.getElementById("late").naturalWidth,
+            document.getElementById("late").style.filter,
+            getComputedStyle(document.getElementById("hero")).backgroundImage.slice(0, 20)]"#;
+        let expected = serde_json::json!([60, "invert(1)", "url(\"data:image/png;"]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while inspect(&view, late)? != expected {
+            ensure!(Instant::now() < deadline, "{}", inspect(&view, late)?);
+        }
+        assert_eq!(view.signals.generation.get(), generation, "page reloaded");
         Ok(())
+    }
+
+    // Black artwork on a transparent background.
+    fn black_logo() -> image::RgbaImage {
+        image::RgbaImage::from_fn(60, 60, |x, _| {
+            image::Rgba([0, 0, 0, if x < 30 { 255 } else { 0 }])
+        })
     }
 }

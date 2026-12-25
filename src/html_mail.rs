@@ -1,9 +1,14 @@
-use std::{collections::BTreeSet, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    process::Stdio,
+    sync::{Arc, Mutex as SyncMutex},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use html5ever::{parse_document, tendril::TendrilSink};
-use mail_parser::{MessageParser, MimeHeaders};
+use mail_parser::{MessageParser, MimeHeaders, PartType};
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -33,21 +38,109 @@ struct RenderJob {
     reply: oneshot::Sender<Result<Page>>,
 }
 
+// Gmail's own defaults. Most mail is tested against them, so they give the
+// closest match for messages that leave the font or line height unset.
+const HEAD: &str = "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\"><style>html{color-scheme:light}body{font:14px/1.5 Arial,Helvetica,sans-serif;overflow-wrap:break-word}img{max-width:calc(100vw - 16px)}img:not([src]){visibility:hidden!important}img[data-tandem-failed]:not([src]):not([alt=\"\"]){visibility:visible!important;opacity:.6}</style>";
+// Marks a CSS image that is not downloaded yet. The reader finds it in the
+// computed style and asks for it, so unused print or phone images stay unfetched.
+pub(crate) const CSS_IMAGE: &str = "data:,tandem-";
+
 pub struct Document {
     pub(crate) html: String,
     animated: Vec<Arc<[u8]>>,
     pub missing: BTreeSet<Url>,
+    /// Personal mail has no layout of its own and reads best in a narrow column.
+    pub(crate) prose: bool,
+    remote: Vec<Url>,
+    images: SyncMutex<LateImages>,
+    quoted: usize,
+}
+
+// Images that arrive after the document was built. The reader adds them to the
+// open page, which keeps its scroll position and selection.
+#[derive(Default)]
+struct LateImages {
+    wanted: BTreeSet<usize>,
+    loaded: Vec<(usize, Arc<str>)>,
+    bytes: usize,
+}
+
+impl Document {
+    fn new() -> Self {
+        Self {
+            html: HEAD.to_owned(),
+            animated: Vec::new(),
+            missing: BTreeSet::new(),
+            prose: true,
+            remote: Vec::new(),
+            images: SyncMutex::default(),
+            quoted: 0,
+        }
+    }
+
+    pub(crate) fn want_image(&self, index: usize) {
+        if index < self.remote.len() {
+            let mut images = self.images.lock().unwrap();
+            if !images
+                .loaded
+                .iter()
+                .any(|(loaded, uri)| *loaded == index && !uri.is_empty())
+            {
+                images.wanted.insert(index);
+            }
+        }
+    }
+
+    pub fn wanted_images(&self) -> Vec<(usize, Url)> {
+        let images = self.images.lock().unwrap();
+        images
+            .wanted
+            .iter()
+            .map(|index| (*index, self.remote[*index].clone()))
+            .collect()
+    }
+
+    pub fn add_image(&self, index: usize, bytes: &[u8]) {
+        let mut images = self.images.lock().unwrap();
+        images.wanted.remove(&index);
+        if images.bytes + bytes.len() <= MAX_IMAGES
+            && let Some(uri) = data_uri(bytes)
+        {
+            images.bytes += uri.len();
+            images.loaded.push((index, uri.into()));
+        }
+    }
+
+    /// An empty address tells the page to show the caption instead.
+    pub fn fail_image(&self, index: usize) {
+        let mut images = self.images.lock().unwrap();
+        images.loaded.push((index, "".into()));
+    }
+
+    pub(crate) fn images_after(&self, count: usize) -> Vec<(usize, Arc<str>)> {
+        let images = self.images.lock().unwrap();
+        images.loaded.get(count..).unwrap_or_default().to_vec()
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.html.len() + self.images.lock().unwrap().bytes
+    }
+
+    fn remote_index(&mut self, url: Url) -> usize {
+        self.remote
+            .iter()
+            .position(|known| *known == url)
+            .unwrap_or_else(|| {
+                self.remote.push(url);
+                self.remote.len() - 1
+            })
+    }
 }
 
 pub fn from_mime(raw: &[u8], cached_image: impl Fn(&Url) -> Option<Vec<u8>>) -> Option<Document> {
     let message = MessageParser::default().parse(raw)?;
-    let html = message.html_bodies().find_map(message_body::html_part)?;
-    let dom: RcDom = parse_document(RcDom::default(), Default::default()).one(html);
-    let mut document = Document {
-        html: "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\"><style>html{color-scheme:light}body{font:14px Arial,sans-serif;overflow-wrap:break-word}img{max-width:calc(100vw - 16px);height:auto}img:not([src]){visibility:hidden!important}</style>".to_owned(),
-        animated: Vec::new(),
-        missing: BTreeSet::new(),
-    };
+    message.html_bodies().find_map(message_body::html_part)?;
+    let mut document = Document::new();
     let mut remaining = MAX_IMAGES;
     let embedded = |id: &str| {
         let part = message
@@ -57,15 +150,30 @@ pub fn from_mime(raw: &[u8], cached_image: impl Fn(&Url) -> Option<Vec<u8>>) -> 
         let bytes = part.contents();
         (part.is_binary() && bytes.len() <= IMAGE_LIMIT).then(|| Arc::from(bytes))
     };
-    for child in dom.document.children.borrow().iter() {
-        write_node(
-            child,
-            &mut document,
-            &embedded,
-            &cached_image,
-            &mut remaining,
-            0,
-        );
+    // Apple Mail splits the text around an attachment, and mailing lists append
+    // a plain footer. All of those parts belong to the message.
+    for part in message.html_bodies() {
+        if let Some(html) = message_body::html_part(part) {
+            let dom: RcDom = parse_document(RcDom::default(), Default::default()).one(html);
+            for child in dom.document.children.borrow().iter() {
+                write_node(
+                    child,
+                    &mut document,
+                    &embedded,
+                    &cached_image,
+                    &mut remaining,
+                    0,
+                );
+            }
+        } else if let PartType::Text(text) = &part.body
+            && !text.trim().is_empty()
+        {
+            document
+                .html
+                .push_str("<div style=\"white-space:pre-wrap;overflow-wrap:anywhere\">");
+            escape(&mut document.html, text.trim_end());
+            document.html.push_str("</div>");
+        }
     }
     Some(document)
 }
@@ -125,9 +233,13 @@ fn write_node(
                         _ => None,
                     })
                     .collect();
-                if !text.contains('<') {
+                // Outlook wraps its rules in an HTML comment, which CSS ignores.
+                // Only a closing tag could end the element early.
+                if !text.to_ascii_lowercase().contains("</style") {
+                    document.note_css(&text);
+                    let css = write_css(&text, document, embedded, cached, remaining);
                     document.html.push_str("<style>");
-                    document.html.push_str(&text);
+                    document.html.push_str(&css);
                     document.html.push_str("</style>");
                 }
                 return;
@@ -149,6 +261,11 @@ fn write_node(
             {
                 return;
             }
+            if tag == "center"
+                || attr("align").is_some_and(|align| align.eq_ignore_ascii_case("center"))
+            {
+                document.note_layout();
+            }
             let emitted = !matches!(tag, "html" | "head" | "form" | "picture");
             if emitted {
                 document.html.push('<');
@@ -157,8 +274,7 @@ fn write_node(
                     let key = attr.name.local.as_ref();
                     if matches!(
                         key,
-                        "style"
-                            | "class"
+                        "class"
                             | "id"
                             | "align"
                             | "valign"
@@ -184,9 +300,25 @@ fn write_node(
                             | "type"
                             | "reversed"
                             | "nowrap"
+                            | "hspace"
+                            | "vspace"
                     ) {
                         write_attr(&mut document.html, key, &attr.value);
                     }
+                }
+                // The attribute form of a background loses to CSS, so it goes first.
+                let mut css = String::new();
+                if let Some(raw) = attr("background") {
+                    css.push_str(&format!(
+                        "background-image:url({});",
+                        raw.trim().replace(['(', ')', '"', '\'', ';', ' '], "")
+                    ));
+                }
+                css.push_str(attr("style").unwrap_or_default());
+                if !css.is_empty() {
+                    document.note_css(&css);
+                    let css = write_css(&css, document, embedded, cached, remaining);
+                    write_attr(&mut document.html, "style", &css);
                 }
                 if tag == "a"
                     && let Some(link) = attr("href").and_then(message_body::web_url)
@@ -208,9 +340,11 @@ fn write_node(
                 document.html.push('>');
             }
             if !matches!(tag, "area" | "br" | "col" | "hr" | "img" | "source" | "wbr") {
+                document.quoted += usize::from(tag == "blockquote");
                 for child in node.children.borrow().iter() {
                     write_node(child, document, embedded, cached, remaining, depth + 1);
                 }
+                document.quoted -= usize::from(tag == "blockquote");
                 if emitted {
                     document.html.push_str("</");
                     document.html.push_str(tag);
@@ -222,39 +356,145 @@ fn write_node(
     }
 }
 
+impl Document {
+    fn note_layout(&mut self) {
+        // A newsletter quoted in a reply does not make the reply a newsletter.
+        self.prose &= self.quoted > 0;
+    }
+
+    fn note_css(&mut self, css: &str) {
+        if self.prose && self.quoted == 0 {
+            let css = css.to_ascii_lowercase();
+            let centered = css.split([';', '{', '}']).any(|rule| {
+                rule.split_once(':').is_some_and(|(key, value)| {
+                    (key.trim().starts_with("margin") && value.contains("auto"))
+                        || (key.trim() == "text-align" && value.contains("center"))
+                })
+            });
+            if centered {
+                self.note_layout();
+            }
+        }
+    }
+}
+
+// Adjusts sender CSS for the reader. The reader adapts light colors itself, so
+// it must not also receive a sender's partial dark mode when the desktop is dark.
+fn write_css(
+    css: &str,
+    document: &mut Document,
+    embedded: &dyn Fn(&str) -> Option<Arc<[u8]>>,
+    cached: &impl Fn(&Url) -> Option<Vec<u8>>,
+    remaining: &mut usize,
+) -> String {
+    let lower = css.to_ascii_lowercase();
+    let mut output = String::with_capacity(css.len());
+    let mut done = 0;
+    let mut at = 0;
+    while let Some(next) = lower[at..].find(['u', 'p']).map(|found| found + at) {
+        at = next + 1;
+        if lower[next..].starts_with("prefers-color-scheme") {
+            let Some(end) = lower[next..].find(')').map(|end| end + next) else {
+                break;
+            };
+            output.push_str(&css[done..next]);
+            // Always true for light, always false for dark.
+            output.push_str(if lower[next..end].contains("dark") {
+                "max-width:0"
+            } else {
+                "min-width:0"
+            });
+            (done, at) = (end, end);
+        } else if lower[next..].starts_with("url(") {
+            let start = next + 4;
+            let Some(end) = lower[start..].find(')').map(|end| end + start) else {
+                break;
+            };
+            at = end;
+            let declaration = lower[..next].rfind(['{', '}', ';']).map_or(0, |i| i + 1);
+            if !lower[declaration..next]
+                .trim_start()
+                .starts_with("background")
+            {
+                continue;
+            }
+            let raw = css[start..end].trim().trim_matches(['"', '\'']);
+            let Some(source) = message_body::image_source(raw, embedded) else {
+                continue;
+            };
+            output.push_str(&css[done..start]);
+            let bytes = match source {
+                ImageSource::Local(bytes) => Some(bytes),
+                ImageSource::Remote(url) => {
+                    let bytes = cached(&url).map(Arc::from);
+                    if bytes.is_none() {
+                        let index = document.remote_index(url);
+                        output.push_str(&format!("{CSS_IMAGE}{index}"));
+                    }
+                    bytes
+                }
+            };
+            if let Some(bytes) = bytes
+                && let Some(uri) = take_budget(&bytes, remaining)
+            {
+                output.push_str(&uri);
+            }
+            done = end;
+        }
+    }
+    output.push_str(&css[done..]);
+    output
+}
+
+fn data_uri(bytes: &[u8]) -> Option<String> {
+    let kind = match image::guess_format(bytes) {
+        Ok(image::ImageFormat::Gif) => "gif",
+        Ok(image::ImageFormat::Jpeg) => "jpeg",
+        Ok(image::ImageFormat::Png) => "png",
+        Ok(image::ImageFormat::WebP) => "webp",
+        _ => return None,
+    };
+    let mut uri = format!("data:image/{kind};base64,");
+    STANDARD.encode_string(bytes, &mut uri);
+    Some(uri)
+}
+
+fn take_budget(bytes: &[u8], remaining: &mut usize) -> Option<String> {
+    if bytes.len() > IMAGE_LIMIT || bytes.len() > *remaining {
+        return None;
+    }
+    let uri = data_uri(bytes)?;
+    *remaining -= bytes.len();
+    Some(uri)
+}
+
 fn write_image(
     document: &mut Document,
     source: ImageSource,
     cached: &impl Fn(&Url) -> Option<Vec<u8>>,
     remaining: &mut usize,
 ) {
-    let bytes = match source {
+    let bytes: Arc<[u8]> = match source {
         ImageSource::Local(bytes) => bytes,
         ImageSource::Remote(url) => match cached(&url) {
             Some(bytes) => bytes.into(),
             None => {
+                let index = document.remote_index(url.clone());
                 document.missing.insert(url);
+                document.want_image(index);
+                write_attr(&mut document.html, "data-tandem-image", &index.to_string());
                 return;
             }
         },
     };
-    if bytes.len() > IMAGE_LIMIT || bytes.len() > *remaining {
+    let Some(uri) = take_budget(&bytes, remaining) else {
         return;
-    }
-    let kind = match image::guess_format(&bytes) {
-        Ok(image::ImageFormat::Gif) => "gif",
-        Ok(image::ImageFormat::Jpeg) => "jpeg",
-        Ok(image::ImageFormat::Png) => "png",
-        Ok(image::ImageFormat::WebP) => "webp",
-        _ => return,
     };
-    *remaining -= bytes.len();
-    document.html.push_str(" src=\"data:image/");
-    document.html.push_str(kind);
-    document.html.push_str(";base64,");
-    STANDARD.encode_string(&bytes, &mut document.html);
+    let gif = uri.starts_with("data:image/gif");
+    document.html.push_str(" src=\"");
+    document.html.push_str(&uri);
     document.html.push('"');
-    if kind == "gif" && document.animated.len() < 8 {
+    if gif && document.animated.len() < 8 {
         write_attr(
             &mut document.html,
             "data-tandem-gif",
@@ -730,6 +970,106 @@ mod tests {
                 "{filtered} survived sanitization"
             );
         }
+    }
+
+    fn read(html: &str) -> Document {
+        let raw = format!("Content-Type: text/html; charset=utf-8\r\n\r\n{html}");
+        from_mime(raw.as_bytes(), |_| None).unwrap()
+    }
+
+    fn png() -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([9, 9, 9, 255]))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn keeps_outlook_rules_and_ignores_the_senders_dark_mode() {
+        let page = read(
+            "<style><!-- p.MsoNormal {margin:0in} --></style>
+             <style>@media (prefers-color-scheme: dark) {p {color:red}}
+                    @media screen and (PREFERS-COLOR-SCHEME:light) {p {color:blue}}</style><p>Hi</p>",
+        );
+        assert!(page.html.contains("p.MsoNormal {margin:0in}"));
+        assert!(page.html.contains("@media (max-width:0) {p {color:red}}"));
+        assert!(
+            page.html
+                .contains("@media screen and (min-width:0) {p {color:blue}}")
+        );
+    }
+
+    #[test]
+    fn css_images_wait_for_the_page_to_use_them() {
+        let html = r#"<style>@font-face {src: url(https://example.org/font.woff)}
+            @media print {#t {background-image: url('https://example.org/printed.gif')}}</style>
+            <table background="https://example.org/tile.png"><tr>
+            <td style="background: #123 url(https://example.org/hero.png) center">Hi</td></tr></table>"#;
+        let page = read(html);
+        // A print rule can report that the message was printed. Only images
+        // that the open page actually shows may be requested.
+        assert!(page.wanted_images().is_empty());
+        for (index, name) in ["printed.gif", "tile.png", "hero.png"].iter().enumerate() {
+            assert!(page.html.contains(&format!("{CSS_IMAGE}{index}")), "{name}");
+            assert!(page.remote[index].path().ends_with(name));
+        }
+        page.want_image(2);
+        page.want_image(99);
+        assert_eq!(page.wanted_images().len(), 1);
+        page.add_image(2, &png());
+        assert!(page.wanted_images().is_empty());
+        assert!(
+            page.images_after(0)[0]
+                .1
+                .starts_with("data:image/png;base64,")
+        );
+
+        let raw = format!("Content-Type: text/html\r\n\r\n{html}");
+        let page = from_mime(raw.as_bytes(), |url| {
+            url.path().ends_with("hero.png").then(png)
+        })
+        .unwrap();
+        assert!(
+            page.html
+                .contains("background: #123 url(data:image/png;base64,")
+        );
+    }
+
+    #[test]
+    fn failed_images_can_be_retried() {
+        let page = read(r#"<img src="https://example.org/a.png" alt="Chart">"#);
+        page.fail_image(0);
+        assert_eq!(&*page.images_after(0)[0].1, "");
+        assert_eq!(page.wanted_images().len(), 1);
+        page.add_image(0, &png());
+        assert_eq!(page.images_after(1).len(), 1);
+        assert!(page.wanted_images().is_empty());
+    }
+
+    #[test]
+    fn shows_every_part_of_a_message_split_around_an_attachment() {
+        let raw = concat!(
+            "Content-Type: multipart/mixed; boundary=b\r\n\r\n",
+            "--b\r\nContent-Type: text/html\r\n\r\n<p>Before</p>\r\n",
+            "--b\r\nContent-Type: application/pdf\r\n",
+            "Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n",
+            "--b\r\nContent-Type: text/html\r\n\r\n<p>After</p>\r\n",
+            "--b\r\nContent-Type: text/plain\r\n\r\nList <footer>\r\n--b--\r\n",
+        );
+        let page = from_mime(raw.as_bytes(), |_| None).unwrap();
+        for text in ["Before", "After", "List &lt;footer&gt;"] {
+            assert!(page.html.contains(text), "{text}");
+        }
+        assert!(!page.html.contains("PDF"));
+    }
+
+    #[test]
+    fn only_messages_without_their_own_layout_get_a_reading_column() {
+        assert!(read("<div>Hi</div><blockquote><center>Ad</center></blockquote>").prose);
+        assert!(read("<p style='margin:0 0 1em'>Hi</p>").prose);
+        assert!(!read("<style>.card {margin: 0 auto}</style><div class=card>Hi</div>").prose);
+        assert!(!read("<table align=center><tr><td>Hi</td></tr></table>").prose);
     }
 
     #[tokio::test]

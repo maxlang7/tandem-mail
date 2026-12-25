@@ -12,7 +12,7 @@ Browse multiple Gmail accounts together, search downloaded mail offline, and rep
 - Offline full-text search with Gmail-style operators, plus live Gmail search.
 - Rich-text replies with bold, italics, underline, and custom links. Drafts and attachments autosave locally.
 - Ten-second send undo, local scheduling and snooze, and keyboard navigation throughout.
-- Native reading for everyday mail and an isolated Brave renderer for designed HTML messages.
+- One sandboxed WebKit reader for every HTML message, recolored to match the app theme.
 - Optional AI reply drafting through a signed-in Codex CLI, with a chance to review every reply.
 - A local MCP server for searching and reading cached mail. Sending requires an explicit flag.
 
@@ -133,14 +133,17 @@ actions and sending, and Gmail settings access for server-side filters.
   picker, which uses Yazi on Aragorn. **Download all** saves every attachment in
   the message to the same folder. Right-click and choose **Save to Downloads**
   for a quick save. The **Message** menu can also export the original `.eml`.
-- In Auto, the reader uses the simplified view for ordinary mail and live
-  WebKitGTK for designed mail. Use the **Message** menu to switch layouts or
-  show the sender's colors. By default HTML messages use Tandem's palette,
-  and text can be selected and copied directly.
+- Every HTML message opens in WebKitGTK; plain-text mail uses the native text
+  view. Tandem maps light backgrounds and dark text to its own palette. Buttons,
+  banners, and other strong colors stay as sent, and dark logos get a light
+  backing. Use the **Message** menu to show the sender's exact colors or a
+  simplified text view. Text can be selected and copied directly.
 - Tandem prepares inbox mail in the background across accounts, even while
   another view is open. Archiving cancels that message's preload.
 - Public remote images can load during preloading and remain available offline
-  after downloading. Tandem hides known tracking pixels. A remote server can
+  after downloading. They appear in place without reloading the message.
+  Background images load only if the open page uses them, which skips the ones
+  that report printing or forwarding. Tandem hides known tracking pixels. A remote server can
   still learn when Tandem fetches an image from it.
 
 ### Rendering benchmark
