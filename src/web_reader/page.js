@@ -257,8 +257,12 @@
     };
 
     const report = () => {
-        const bottom = body.getBoundingClientRect().height;
-        post("height", Math.ceil(Math.max(1, bottom, body.offsetHeight, body.scrollHeight) + 16));
+        // The root wraps the body and its margins. Positioned content can reach
+        // past both. A height beyond the document leaves the end unreachable.
+        const box = body.getBoundingClientRect().height;
+        const past = Math.max(0, body.scrollHeight - body.offsetHeight);
+        const scale = body.offsetHeight ? box / body.offsetHeight : Number(body.style.zoom) || 1;
+        post("height", Math.ceil(Math.max(1, root.getBoundingClientRect().height + past * scale)));
     };
     const settle = () => {
         const top = Number(root.getAttribute("data-tandem-scroll")) || 0;

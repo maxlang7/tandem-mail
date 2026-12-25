@@ -17,7 +17,7 @@ use webkit6::{
     UserScriptInjectionTime, UserStyleLevel, UserStyleSheet, WebView,
 };
 
-use crate::{html_mail::Document, message_body::web_url, ui::Theme};
+use crate::{html_mail::Document, message_body::web_url, momentum::Momentum, ui::Theme};
 
 type MessageKey = (String, String);
 fn bridge_id() -> Id {
@@ -28,11 +28,10 @@ const PAGE_SCRIPT: &str = include_str!("web_reader/page.js");
 // Most pages are ready sooner, so a spinner would only flicker.
 const SPINNER_DELAY: Duration = Duration::from_millis(300);
 
-// The Wayland subsurface delivers the wheel to the page, not to GTK. The
-// listener has to live in the page's own world so preventDefault runs.
-// The outer egui scroll area owns the offset. A wheel still moves the
-// document under the fixed-size view, which paints as an empty pane, so
-// snap the document back to the attribute egui last wrote.
+// The outer egui scroll area owns the offset. GTK takes the wheel before the
+// page does, but a text selection or a focus change can still move the document
+// under the fixed-size view. Snap it back to the attribute egui last wrote.
+// The listener has to live in the page's own world so preventDefault runs.
 const INPUT_BRIDGE: &str = r#"(() => {
     if (window.tandemInputBridge) return;
     window.tandemInputBridge = true;
@@ -174,12 +173,14 @@ pub fn display(
         egui::Spinner::new().paint_at(ui, Rect::from_center_size(center, egui::vec2(20., 20.)));
     }
     if let Some(still) = still {
-        ui.painter().image(
-            still.texture.id(),
-            Rect::from_min_size(rect.min + still.offset, still.size),
-            Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-            Color32::WHITE,
-        );
+        ui.painter()
+            .with_clip_rect(rect.intersect(ui.clip_rect()))
+            .image(
+                still.texture.id(),
+                Rect::from_min_size(rect.min + still.offset, still.size),
+                Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                Color32::WHITE,
+            );
     }
     ui.ctx().data_mut(|data| {
         data.get_temp_mut_or_default::<FrameState>(bridge_id())
@@ -228,22 +229,32 @@ pub struct Reader {
     warmed: bool,
 }
 
-#[derive(Default)]
 struct Input {
+    momentum: Rc<Momentum>,
     wheel: Cell<f32>,
     links: RefCell<Vec<Url>>,
     keys: RefCell<Vec<egui::Event>>,
 }
 
 impl Reader {
-    pub fn new(overlay: &gtk4::Overlay, wake: Rc<dyn Fn()>, focus_egui: Rc<dyn Fn()>) -> Self {
+    pub fn new(
+        overlay: &gtk4::Overlay,
+        wake: Rc<dyn Fn()>,
+        focus_egui: Rc<dyn Fn()>,
+        momentum: Rc<Momentum>,
+    ) -> Self {
         Self {
             views: HashMap::new(),
             failed: Vec::new(),
             spare: None,
             session: None,
             overlay: overlay.clone(),
-            input: Rc::new(Input::default()),
+            input: Rc::new(Input {
+                momentum,
+                wheel: Cell::default(),
+                links: RefCell::default(),
+                keys: RefCell::default(),
+            }),
             wake,
             focus_egui,
             scroll_area: None,
@@ -256,13 +267,22 @@ impl Reader {
     }
 
     pub fn begin_frame(&mut self, ctx: &Context) -> Vec<Url> {
-        let delta = self.input.wheel.replace(0.);
+        let momentum = &self.input.momentum;
+        let delta = self.input.wheel.replace(0.) + momentum.step(true, Instant::now());
+        if self.scroll_area.is_none() && momentum.over_page() {
+            momentum.stop();
+        }
         self.reapply_scroll = delta != 0.;
         if delta != 0.
             && let Some(area) = self.scroll_area
         {
-            let mut state = area.state;
-            state.offset.y = (state.offset.y + delta).clamp(0., area.max_offset.max(0.));
+            // Two frames can run before `present`, so its copy may be stale.
+            let mut state = scroll_area::State::load(ctx, area.id).unwrap_or(area.state);
+            let wanted = state.offset.y + delta;
+            state.offset.y = wanted.clamp(0., area.max_offset.max(0.));
+            if state.offset.y != wanted {
+                momentum.stop();
+            }
             state.store(ctx, area.id);
         }
         ctx.input_mut(|input| input.events.append(&mut self.input.keys.borrow_mut()));
@@ -314,10 +334,22 @@ impl Reader {
         // there makes GTK skip the HTML overlay for that frame.
         let reader = reader.clone();
         let ctx = ctx.clone();
-        glib::idle_add_local_once(move || reader.borrow_mut().present(&ctx, frame, covered));
+        // Run before the next redraw. A busy page would otherwise starve this and
+        // leave the message behind the rest of the thread.
+        let mut frame = Some(frame);
+        glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
+            if let Some(frame) = frame.take() {
+                reader.borrow_mut().present(&ctx, frame, covered);
+            }
+            glib::ControlFlow::Break
+        });
     }
 
     fn present(&mut self, ctx: &Context, frame: FrameState, covered: bool) {
+        // A glide belongs to the thread it started in.
+        if self.scroll_area.map(|area| area.id) != frame.scroll.map(|area| area.id) {
+            self.input.momentum.stop();
+        }
         self.scroll_area = frame.scroll;
         let reapply = self.reapply_scroll;
         self.reapply_scroll = false;
@@ -345,10 +377,10 @@ impl Reader {
             }
         }
         for body in frame.bodies {
-            let mut visible = body.rect.intersect(body.clip);
-            if let Some(area) = frame.scroll {
-                visible = visible.intersect(area.clip);
-            }
+            let pane = frame
+                .scroll
+                .map_or(body.clip, |area| body.clip.intersect(area.clip));
+            let visible = body.rect.intersect(pane);
             if !visible.is_positive() {
                 if let Some(page) = self.views.get_mut(&body.id) {
                     page.hide();
@@ -360,7 +392,7 @@ impl Reader {
                     && page.visible
                 {
                     if newly_covered {
-                        page.capture(&body, visible, &self.stills, ctx);
+                        page.capture(&body, &self.stills, ctx);
                     } else if self.stills.borrow().contains_key(&body.id) {
                         page.hide();
                     }
@@ -388,7 +420,7 @@ impl Reader {
                 }
             }
             if let Some(page) = self.views.get_mut(&body.id) {
-                page.show(&body, visible, reapply, ctx);
+                page.show(&body, pane, reapply, ctx);
             }
         }
     }
@@ -432,10 +464,16 @@ struct Signals {
     crashes: Cell<u32>,
 }
 
+// Where the page sits inside its clip: offset, width, and height.
+type Place = (i32, i32, i32);
+
 // Clips the web view to the egui scroll area. Hidden widgets skip layout, so a
 // page that is still measuring stays allocated and fully transparent.
 struct Page {
-    clip: gtk4::Fixed,
+    // Overlay children do not affect the size of the overlay, so the page can be
+    // larger than the part of it that shows.
+    clip: gtk4::Overlay,
+    place: Rc<Cell<Place>>,
     view: WebView,
     layout: Rc<Cell<Layout>>,
     signals: Rc<Signals>,
@@ -470,7 +508,13 @@ impl Page {
         settings.set_allow_modal_dialogs(false);
         settings.set_javascript_can_open_windows_automatically(false);
 
-        let clip = gtk4::Fixed::new();
+        let clip = gtk4::Overlay::new();
+        let place = Rc::new(Cell::new((0, 1, 1)));
+        let position = place.clone();
+        clip.connect_get_child_position(move |_, _| {
+            let (y, width, height) = position.get();
+            Some(gdk::Rectangle::new(0, y, width, height))
+        });
         connect_input(&view, &clip, input, wake, focus_egui)?;
         let layout = Rc::new(Cell::new(Layout::Loading));
         let signals = Rc::new(Signals::default());
@@ -480,10 +524,11 @@ impl Page {
         clip.set_valign(gtk4::Align::Start);
         clip.set_can_target(false);
         clip.set_visible(false);
-        clip.put(&view, 0., 0.);
+        clip.add_overlay(&view);
         overlay.add_overlay(&clip);
         Ok(Self {
             clip,
+            place,
             view,
             layout,
             signals,
@@ -511,37 +556,42 @@ impl Page {
         }
     }
 
-    fn show(&mut self, body: &Body, visible: Rect, reapply: bool, ctx: &Context) {
+    fn show(&mut self, body: &Body, pane: Rect, reapply: bool, ctx: &Context) {
         let edges = |rect: Rect| {
             [rect.left(), rect.top(), rect.right(), rect.bottom()].map(|point| point.round() as i32)
         };
-        let clip = edges(visible);
+        let clip = edges(body.rect.intersect(pane));
         if clip[0] >= clip[2] || clip[1] >= clip[3] {
             self.hide();
             return;
         }
-        // GtkFixed cannot clip a Wayland subsurface, so the view is exactly the
-        // visible rectangle and the document moves with scrollTop.
-        let scroll_top = (visible.top() - body.rect.top()).max(0.).round();
-        let bounds_changed = self.bounds != Some(clip);
-        if bounds_changed {
-            let width = (clip[2] - clip[0]).max(1);
-            let height = (clip[3] - clip[1]).max(1);
-            let old_size = self
-                .bounds
-                .map(|bounds| (bounds[2] - bounds[0], bounds[3] - bounds[1]));
+        // The page is always as tall as the pane. Resizing it to the visible part
+        // would lay it out and repaint it on every step while the top or bottom
+        // of the message is on screen. There, only the widget moves. Between the
+        // two ends it stays put and the document scrolls.
+        let [_, top, _, bottom] = edges(body.rect);
+        let [_, pane_top, _, pane_bottom] = edges(pane);
+        let height = (pane_bottom - pane_top).max(1);
+        let scroll = (pane_top - top).clamp(0, (bottom - top - height).max(0));
+        let place = (top + scroll - clip[1], clip[2] - clip[0], height);
+        let old = self.place.replace(place);
+        if old != place {
+            self.clip.queue_allocate();
+        }
+        let resized = (old.1, old.2) != (place.1, place.2);
+        if resized {
+            // A resize needs another frame before it paints.
+            let wake = self.wake.clone();
+            glib::idle_add_local_once(move || wake());
+        }
+        if self.bounds != Some(clip) {
             self.clip.set_margin_start(clip[0]);
             self.clip.set_margin_top(clip[1]);
-            // Resizing drops the Wayland surface. A same-size move must not
-            // do that, and a real resize needs another frame before it paints.
-            if old_size != Some((width, height)) {
-                self.clip.set_size_request(width, height);
-                self.view.set_size_request(width, height);
-                let wake = self.wake.clone();
-                glib::idle_add_local_once(move || wake());
-            }
+            self.clip
+                .set_size_request(clip[2] - clip[0], clip[3] - clip[1]);
             self.bounds = Some(clip);
         }
+        let scroll_top = scroll as f32;
         let scroll_changed = self.signals.scroll_top.replace(scroll_top) != scroll_top;
         let colors = Some((body.theme.dark, body.original_colors));
         let crashed = std::mem::replace(&mut self.crashes, self.signals.crashes.get())
@@ -555,7 +605,7 @@ impl Page {
         {
             self.colors = colors;
             self.load(body);
-        } else if (scroll_changed || bounds_changed || reapply) && !self.view.is_loading() {
+        } else if (scroll_changed || resized || reapply) && !self.view.is_loading() {
             self.run(&scroll_script(scroll_top));
         }
         if matches!(self.layout.get(), Layout::Loading)
@@ -653,12 +703,13 @@ impl Page {
     fn capture(
         &self,
         body: &Body,
-        visible: Rect,
         stills: &Rc<RefCell<HashMap<MessageKey, Option<Still>>>>,
         ctx: &Context,
     ) {
         let (id, stills, ctx) = (body.id.clone(), stills.clone(), ctx.clone());
-        let (offset, size) = (visible.min - body.rect.min, visible.size());
+        let (_, width, height) = self.place.get();
+        let offset = egui::vec2(0., self.signals.scroll_top.get());
+        let size = egui::vec2(width as f32, height as f32);
         self.view.snapshot(
             SnapshotRegion::Visible,
             SnapshotOptions::empty(),
@@ -721,7 +772,7 @@ impl Drop for Page {
 
 fn connect_input(
     view: &WebView,
-    clip: &gtk4::Fixed,
+    clip: &gtk4::Overlay,
     input: &Rc<Input>,
     wake: &Rc<dyn Fn()>,
     focus_egui: &Rc<dyn Fn()>,
@@ -767,14 +818,15 @@ fn connect_input(
 
     let wheel = input.clone();
     let wake_for_scroll = wake.clone();
-    let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
+    let scroll = crate::host::scroll_controller(&input.momentum, true, wake);
     scroll.set_propagation_phase(gtk4::PropagationPhase::Capture);
     scroll.connect_scroll(move |controller, _dx, dy| {
-        let delta = match controller.unit() {
-            gdk::ScrollUnit::Wheel => dy as f32 * 48.,
-            _ => dy as f32,
-        };
-        wheel.wheel.set(wheel.wheel.get() + delta);
+        if controller.unit() == gdk::ScrollUnit::Wheel {
+            wheel.momentum.ease(dy as f32 * 48.);
+        } else {
+            wheel.momentum.stop();
+            wheel.wheel.set(wheel.wheel.get() + dy as f32);
+        }
         wake_for_scroll();
         glib::Propagation::Stop
     });
@@ -784,7 +836,9 @@ fn connect_input(
     let focus = view.clone();
     let click = gtk4::GestureClick::new();
     click.set_button(0);
+    let pressed = input.clone();
     click.connect_pressed(move |_, _, _, _| {
+        pressed.momentum.stop();
         focus.grab_focus();
     });
     view.add_controller(click);
@@ -816,7 +870,7 @@ fn connect_input(
                 _ => 0.,
             };
             if delta != 0. {
-                input.wheel.set(input.wheel.get() + delta);
+                input.momentum.ease(delta);
                 wake_keys();
                 // Stay in the message so the next Page Up or Page Down still scrolls it.
                 return glib::Propagation::Stop;
@@ -825,6 +879,7 @@ fn connect_input(
         let Some(key) = name.as_deref().and_then(crate::host::egui_key) else {
             return glib::Propagation::Proceed;
         };
+        input.momentum.stop();
         input.keys.borrow_mut().push(egui::Event::Key {
             key,
             physical_key: None,
@@ -961,12 +1016,13 @@ fn apply_colors(view: &WebView, body: &Body) {
     } else {
         body.theme.surface
     };
-    // A full-height wrapper would otherwise follow the size of the pane.
+    // A full-height wrapper would otherwise follow the size of the pane. Some
+    // senders position their whole layout, so the body has to contain it.
     let mut css = format!(
         "html {{ overflow-y: hidden !important; scrollbar-width: none !important; scroll-behavior: auto !important;
                  height: auto !important; min-height: 0 !important; color-scheme: light !important;
                  background: #{:02x}{:02x}{:02x} !important; }}
-         body {{ display: flow-root !important; height: auto !important; min-height: 0 !important; }}
+         body {{ display: flow-root !important; position: relative !important; height: auto !important; min-height: 0 !important; }}
          * {{ transition: none !important; }}",
         background.r(),
         background.g(),
@@ -1045,7 +1101,7 @@ mod tests {
         let overlay = gtk4::Overlay::new();
         window.set_child(Some(&overlay));
         window.present();
-        let mut reader = Reader::new(&overlay, Rc::new(|| {}), Rc::new(|| {}));
+        let mut reader = Reader::new(&overlay, Rc::new(|| {}), Rc::new(|| {}), Rc::default());
         let ctx = Context::default();
         let mut view = reader.new_page(&ctx)?;
 
@@ -1131,6 +1187,36 @@ mod tests {
         );
         wait_until(|| restored.borrow().is_some())?;
         assert_eq!(restored.take().unwrap()?.to_str(), "0");
+
+        // The top or bottom edge moving through the pane must not resize the
+        // page, and the document has to reach the offset egui asks for.
+        let shape = "({ y: scrollY, viewport: innerHeight })";
+        let full = inspect(&view, shape)?;
+        for (top, y) in [(200., 0.), (150. - height, height - 300.)] {
+            body.rect = Rect::from_min_size(egui::pos2(0., top), egui::vec2(450., height));
+            view.show(&body, clip, false, &ctx);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let now = inspect(&view, shape)?;
+                assert_eq!(
+                    now["viewport"], full["viewport"],
+                    "scrolling resized the page"
+                );
+                if (now["y"].as_f64().unwrap() - f64::from(y)).abs() < 1. {
+                    break;
+                }
+                ensure!(Instant::now() < deadline, "wanted {y}, got {now}");
+            }
+        }
+        body.rect = clip;
+
+        // Some senders position the whole message, which leaves the body empty.
+        let raw = "Content-Type: text/html\r\n\r\n<body style='margin:0'><div style='position:absolute;top:0;bottom:20px'><p style='height:900px;margin:0'>Trip</p></div></body>";
+        body.id.1 = "positioned".into();
+        body.document = Arc::new(crate::html_mail::from_mime(raw.as_bytes(), |_| None).unwrap());
+        view.show(&body, clip, false, &ctx);
+        wait_until(|| matches!(view.layout.get(), Layout::Ready(_)))?;
+        assert!(matches!(view.layout.get(), Layout::Ready(height) if height == 900.));
 
         let raw = r##"Content-Type: text/html
 

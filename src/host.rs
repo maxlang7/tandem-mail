@@ -17,12 +17,13 @@ use gtk4::{
     prelude::*,
 };
 
-use crate::egui;
+use crate::{egui, momentum::Momentum};
 
 pub struct Embed {
     pub overlay: gtk4::Overlay,
     pub wake: Rc<dyn Fn()>,
     pub focus_egui: Rc<dyn Fn()>,
+    pub momentum: Rc<Momentum>,
 }
 
 pub fn run(
@@ -93,6 +94,7 @@ pub fn run(
             wake();
         }
     });
+    let momentum = Rc::new(Momentum::default());
     install_input(
         &window,
         &area,
@@ -100,6 +102,7 @@ pub fn run(
         modifiers.clone(),
         focused.clone(),
         wake.clone(),
+        &momentum,
     );
 
     let step = Rc::new(RefCell::new(Some(build(
@@ -108,6 +111,7 @@ pub fn run(
             overlay,
             wake,
             focus_egui,
+            momentum: momentum.clone(),
         },
     ))));
     let painter: Rc<RefCell<Option<Painter>>> = Rc::new(RefCell::new(None));
@@ -124,6 +128,7 @@ pub fn run(
         let cursor = cursor.clone();
         let failed = failed.clone();
         let logged = logged.clone();
+        let momentum = momentum.clone();
         move |area, _| {
             if failed.get() {
                 return Propagation::Stop;
@@ -172,6 +177,14 @@ pub fn run(
                     viewport[1],
                 );
             }
+            let glide = momentum.step(false, Instant::now());
+            if glide != 0. {
+                events.borrow_mut().push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., -glide),
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
             let mut input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, logical)),
                 time: Some(started.elapsed().as_secs_f64()),
@@ -191,6 +204,9 @@ pub fn run(
                 };
                 ctx.run(input, |ctx| ui(ctx))
             };
+            if momentum.active() {
+                ctx.request_repaint();
+            }
             let egui::FullOutput {
                 platform_output,
                 textures_delta,
@@ -322,6 +338,7 @@ fn install_input(
     modifiers: Rc<Cell<egui::Modifiers>>,
     focused: Rc<Cell<bool>>,
     wake: Rc<dyn Fn()>,
+    momentum: &Rc<Momentum>,
 ) {
     let im = gtk4::IMMulticontext::new();
     let keys = gtk4::EventControllerKey::new();
@@ -343,7 +360,9 @@ fn install_input(
         let modifiers = modifiers.clone();
         let wake = wake.clone();
         let im = im.clone();
+        let momentum = momentum.clone();
         move |controller, key, _code, state| {
+            momentum.stop();
             on_key(
                 true, controller, &im, key, state, &events, &modifiers, &wake,
             );
@@ -377,7 +396,9 @@ fn install_input(
     motion.connect_leave({
         let events = events.clone();
         let wake = wake.clone();
+        let momentum = momentum.clone();
         move |_| {
+            momentum.enter_page();
             events.borrow_mut().push(egui::Event::PointerGone);
             wake();
         }
@@ -391,7 +412,9 @@ fn install_input(
         let modifiers = modifiers.clone();
         let wake = wake.clone();
         let area = area.clone();
+        let momentum = momentum.clone();
         move |gesture, _, x, y| {
+            momentum.stop();
             area.grab_focus();
             pointer_button(true, gesture, x, y, &events, &modifiers, &wake);
         }
@@ -406,12 +429,14 @@ fn install_input(
     });
     area.add_controller(click);
 
-    let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
+    let scroll = scroll_controller(momentum, false, &wake);
     scroll.connect_scroll({
         let events = events.clone();
         let modifiers = modifiers.clone();
         let wake = wake.clone();
+        let momentum = momentum.clone();
         move |controller, dx, dy| {
+            momentum.stop();
             let unit = match controller.unit() {
                 gtk4::gdk::ScrollUnit::Wheel => egui::MouseWheelUnit::Line,
                 _ => egui::MouseWheelUnit::Point,
@@ -442,6 +467,25 @@ fn install_input(
             wake();
         }
     });
+}
+
+/// Reports the speed of a touchpad scroll when the fingers lift. Resting them on
+/// the touchpad again stops the glide.
+pub(crate) fn scroll_controller(
+    momentum: &Rc<Momentum>,
+    over_page: bool,
+    wake: &Rc<dyn Fn()>,
+) -> gtk4::EventControllerScroll {
+    use gtk4::EventControllerScrollFlags as Flags;
+    let scroll = gtk4::EventControllerScroll::new(Flags::BOTH_AXES | Flags::KINETIC);
+    let begin = momentum.clone();
+    scroll.connect_scroll_begin(move |_| begin.stop());
+    let (glide, wake) = (momentum.clone(), wake.clone());
+    scroll.connect_decelerate(move |_, _, speed| {
+        glide.fling(speed as f32, over_page);
+        wake();
+    });
+    scroll
 }
 
 fn on_key(

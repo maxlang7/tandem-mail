@@ -10,6 +10,8 @@ mod mcp_send;
 mod message_body;
 mod mime;
 mod model;
+#[cfg(target_os = "linux")]
+mod momentum;
 mod remote_image;
 mod search;
 mod store;
@@ -103,6 +105,7 @@ fn main() -> Result<()> {
                 &embed.overlay,
                 embed.wake,
                 embed.focus_egui,
+                embed.momentum,
             ))),
         };
         Box::new(move |ctx| desktop.ui(ctx))
